@@ -118,6 +118,20 @@ set_tests_properties(cli_ensemble_exhaustive PROPERTIES PASS_REGULAR_EXPRESSION 
 add_test(NAME cli_ensemble_bootstrap COMMAND ${MRMR_CLI} -e bootstrap -n 3 -k 2 -s 42 -v quiet -d truncate "${TEST_DATA_DIR}/example.tsv")
 set_tests_properties(cli_ensemble_bootstrap PROPERTIES PASS_REGULAR_EXPRESSION "Consensus Ranking")
 
+# -c beyond the column count is rejected after load (example.tsv has 4 columns)
+add_test(NAME cli_class_out_of_range COMMAND ${MRMR_CLI} -c 5 -d truncate -v quiet "${TEST_DATA_DIR}/example.tsv")
+set_tests_properties(cli_class_out_of_range PROPERTIES PASS_REGULAR_EXPRESSION "-c --class  5 is out of range")
+
+add_test(NAME cli_class_out_of_range_exit COMMAND ${MRMR_CLI} -c 5 -d truncate -v quiet "${TEST_DATA_DIR}/example.tsv")
+set_tests_properties(cli_class_out_of_range_exit PROPERTIES WILL_FAIL true)
+
+add_test(NAME cli_class_last_column COMMAND ${MRMR_CLI} -c 4 -d truncate -v quiet "${TEST_DATA_DIR}/example.tsv")
+set_tests_properties(cli_class_last_column PROPERTIES PASS_REGULAR_EXPRESSION "0\t3\tnumerical_feature")
+
+# Pairwise missing-value mode combined with the bootstrap ensemble
+add_test(NAME cli_missing_pairwise_bootstrap COMMAND ${MRMR_CLI} --missing=pairwise -e bootstrap -n 5 -k 2 -s 1 -d truncate -v quiet "${TEST_DATA_DIR}/missing_example.tsv")
+set_tests_properties(cli_missing_pairwise_bootstrap PROPERTIES PASS_REGULAR_EXPRESSION "Consensus Ranking")
+
 # E2E: class at rank 0, first feature at rank 1
 add_test(NAME cli_e2e_output COMMAND ${MRMR_CLI} -d truncate -v quiet "${TEST_DATA_DIR}/example.tsv")
 set_tests_properties(cli_e2e_output PROPERTIES PASS_REGULAR_EXPRESSION "0\t0\tclass.*\n1\t")
@@ -134,6 +148,9 @@ if(MRMR_CONTINUOUS)
 
     add_test(NAME cli_conflict_disc_cont COMMAND ${MRMR_CLI} --method=continuous --discretize=round "${TEST_DATA_DIR}/mixed_example.tsv")
     set_tests_properties(cli_conflict_disc_cont PROPERTIES WILL_FAIL true)
+
+    add_test(NAME cli_class_out_of_range_cont COMMAND ${MRMR_CLI} --method=continuous -c 9 -v quiet "${TEST_DATA_DIR}/mixed_example.tsv")
+    set_tests_properties(cli_class_out_of_range_cont PROPERTIES PASS_REGULAR_EXPRESSION "-c --class  9 is out of range")
 
     add_test(NAME cli_bare_names_cont COMMAND ${MRMR_CLI} --method=continuous -v quiet "${TEST_DATA_DIR}/example.tsv")
     set_tests_properties(cli_bare_names_cont PROPERTIES PASS_REGULAR_EXPRESSION "Rank\tIndex\tName")

@@ -68,8 +68,8 @@ inline double digamma(double x) {
 //    Each MI call requires sorted copies of both input columns for binary-search
 //    neighbor counting. In the triangular MI cache loop, the outer column is
 //    fixed across ~M inner iterations, causing it to be re-sorted M times
-//    redundantly. A single-entry thread_local cache keyed on (pointer, size)
-//    captures this reuse pattern automatically.
+//    redundantly. A single-entry thread_local cache keyed on the column's
+//    contents captures this reuse pattern automatically.
 //
 //    Alternatives considered and rejected:
 //    - Pre-sorting all M columns: O(M*N) memory, unaffordable for large
@@ -85,10 +85,12 @@ inline double digamma(double x) {
 //    are inherently pair-specific (the 2D joint space changes for every attribute
 //    pair — no caching possible). Sort caching targets the remaining ~16%.
 //
-//    The cache relies on stable column pointers from the calling dataset.
-//    continuous_dataset passes &_data[attr * N] directly (zero-copy for
-//    FloatT==double). mixed_dataset passes _continuous_cols[idx].data().
-//    Both are stable for the dataset's lifetime.
+//    A hit requires the incoming column to equal the cached copy element for
+//    element (an O(N) comparison against the O(N log N) sort it saves). The
+//    cache is never keyed on the column's address: a caller may refill the
+//    same buffer between calls, and a freed dataset's storage may be reused
+//    by the next one (e.g. successive bootstrap resamples), so an address
+//    says nothing about the values behind it.
 //
 //    Callers may also provide pre-sorted arrays via the x_sorted/y_sorted
 //    parameters, bypassing both the cache lookup and internal sort.
@@ -99,27 +101,26 @@ namespace detail {
 /**
  * @brief Single-entry thread_local sort cache for one marginal column.
  *
- * Keyed on (pointer, size) to detect when the same column is passed
- * across consecutive ksg_mi/ross_mixed_mi calls. The cache entry is
+ * Keyed on the column's contents: a hit requires the incoming column to equal
+ * the previously sorted one element for element, so refilling a buffer or
+ * reusing freed storage can never return a stale sort. The cache entry is
  * intentionally leaked (allocated via new, never freed) to avoid static
  * destruction order issues with thread_local in header-only templates.
  */
 struct sorted_marginal_cache {
-  double const *key = nullptr;
-  std::size_t n = 0;
+  std::vector<double> *original = new std::vector<double>();
   std::vector<double> *sorted = new std::vector<double>();
 
   double const *get_or_sort(double const *col, std::size_t col_n, double const *provided) {
     if (provided) {
       return provided;
     }
-    if (key == col && n == col_n) {
+    if (original->size() == col_n && std::equal(col, col + col_n, original->cbegin())) {
       return sorted->data();
     }
-    sorted->assign(col, col + col_n);
+    original->assign(col, col + col_n);
+    *sorted = *original;
     std::sort(sorted->begin(), sorted->end());
-    key = col;
-    n = col_n;
     return sorted->data();
   }
 };

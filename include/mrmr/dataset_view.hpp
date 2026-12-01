@@ -30,6 +30,10 @@
  * When instance weights are provided (e.g., from bootstrap frequency counting),
  * mutual information is computed using weighted histograms via weighted_policy.
  * When no weights are provided, the unweighted integer-histogram path is used.
+ * Either way the marginals come from the view's own joint histogram, never from
+ * the parent's precomputed marginals, and a parent loaded in pairwise
+ * missing-value mode is honored (instances missing either attribute are
+ * skipped).
  *
  * Instance indices are sorted at construction time for cache-friendly access
  * patterns (see README.md Design Notes for benchmarking rationale).
@@ -87,7 +91,9 @@ public:
    * @brief Compute mutual information between two view-local attributes.
    *
    * Uses weighted_policy if weights were provided at construction, otherwise
-   * uses unweighted_policy with integer histograms.
+   * integer histograms. Marginals are derived from the view's joint histogram.
+   * If the parent dataset is in pairwise missing-value mode, instances missing
+   * either attribute are excluded.
    */
   double mutual_information(std::size_t attribute1, std::size_t attribute2) const;
 
@@ -194,25 +200,35 @@ template <typename T> void dataset_view<T>::compute_attribute_information() {
 
 template <typename T>
 double dataset_view<T>::mutual_information(std::size_t attribute1, std::size_t attribute2) const {
-  // Use the SOURCE dataset's attribute_information for histogram sizing because
-  // the cell values (from operator()) are in the source's compacted index space.
-  // The view's resampled subset may have fewer distinct values, but the values
-  // themselves are still indices into the source's [0, k) range.
+  // Use the SOURCE dataset's attribute_information for histogram sizing only:
+  // the cell values (from operator()) are in the source's compacted index space,
+  // and the resampled subset may lack some of them. The marginals, however, must
+  // be the view's own, so every policy below derives them from the joint.
   std::size_t src_attr1 = _attribute_indices[attribute1];
   std::size_t src_attr2 = _attribute_indices[attribute2];
   auto const &src_info1 = _source._attr_info[src_attr1];
   auto const &src_info2 = _source._attr_info[src_attr2];
 
   if (_weights.empty()) {
-    return compute_mi(*this, src_info1, src_info2, attribute1, attribute2, unweighted_policy{});
-  } else {
-    double total_weight = 0;
-    for (auto w : _weights) {
-      total_weight += w;
+    if (_source._use_pairwise_mi) {
+      return compute_mi(*this, src_info1, src_info2, attribute1, attribute2,
+                        pairwise_complete_source_policy<unweighted_policy, dataset_view>{
+                            unweighted_policy{}, *this, attribute1, attribute2});
     }
     return compute_mi(*this, src_info1, src_info2, attribute1, attribute2,
-                      weighted_policy{_weights.data(), total_weight});
+                      joint_marginals_policy{});
   }
+  double total_weight = 0;
+  for (auto w : _weights) {
+    total_weight += w;
+  }
+  weighted_policy const weighted{_weights.data(), total_weight};
+  if (_source._use_pairwise_mi) {
+    return compute_mi(*this, src_info1, src_info2, attribute1, attribute2,
+                      pairwise_complete_source_policy<weighted_policy, dataset_view>{
+                          weighted, *this, attribute1, attribute2});
+  }
+  return compute_mi(*this, src_info1, src_info2, attribute1, attribute2, weighted);
 }
 
 // --- Static factories ---
@@ -233,12 +249,11 @@ dataset_view<T> dataset_view<T>::bootstrap(dataset<T> const &source, std::mt1993
 template <typename T>
 dataset_view<T> dataset_view<T>::stratified_bootstrap(dataset<T> const &source,
                                                       std::size_t class_attr, std::mt19937 &gen) {
-  // Group instances by class value, using the actual number of distinct values
-  std::size_t num_classes = source._attr_info[class_attr].num_values();
-  if (num_classes == 0) {
-    num_classes = 1;
-  }
-  std::vector<std::vector<std::size_t>> class_instances(num_classes);
+  // Group instances by class value. One stratum per representable value: the
+  // compacted values are dense in [0, k), but in pairwise mode a missing class
+  // carries the sentinel (the largest value of T), which forms its own stratum.
+  std::vector<std::vector<std::size_t>> class_instances(
+      static_cast<std::size_t>(std::numeric_limits<T>::max()) + 1);
   for (std::size_t i = 0; i < source.num_instances(); ++i) {
     class_instances[source(class_attr, i)].push_back(i);
   }

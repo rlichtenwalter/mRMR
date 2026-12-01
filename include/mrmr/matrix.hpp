@@ -8,7 +8,9 @@
 #include <cassert>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <valarray>
 #include <vector>
 
@@ -92,7 +94,13 @@ public:
   /** @brief Return the current field delimiter character. */
   char delimiter() const;
 
-  /** @brief Enable missing value handling: non-numeric fields are stored as NaN. */
+  /**
+   * @brief Enable missing value handling for floating-point T.
+   *
+   * When enabled, the tokens NA, NaN, nan, ? and an empty field are stored as
+   * quiet NaN. Any other non-numeric token is an error whether or not missing
+   * values are allowed.
+   */
   void set_allow_missing(bool allow);
 
   /**
@@ -103,8 +111,11 @@ public:
    * terminated by newline characters.
    *
    * @param is Input stream to read from.
-   * @throws std::runtime_error If any row has an inconsistent column count or
-   *                            an unexpected character is encountered.
+   * @throws std::runtime_error If any row has an inconsistent column count
+   *                            (including a final row cut short at end of
+   *                            input), a field is not a number (and not an
+   *                            allowed missing token), or an unexpected
+   *                            character is encountered.
    */
   void read_from(std::istream &is);
 
@@ -222,7 +233,7 @@ template <typename T> void matrix<T>::read_from(std::istream &is) {
 
   // Read values until EOF. When _allow_missing is true, recognized missing
   // value tokens (NA, NaN, ?, empty field) are replaced with NaN instead of
-  // causing a parse error. Unrecognized tokens still throw.
+  // causing a parse error. Any other token that is not a number throws.
   T d;
   auto try_read_value = [&](T &val) -> bool {
     if (is >> val) {
@@ -231,27 +242,25 @@ template <typename T> void matrix<T>::read_from(std::istream &is) {
     if (is.eof()) {
       return false;
     }
-    // Extraction failed — check if it's a recognized missing value token
-    if (_allow_missing && std::is_floating_point<T>::value) {
-      is.clear(); // reset failbit
-      std::string token;
-      // Read until delimiter or newline
-      char ch;
-      while (is.get(ch)) {
-        if (ch == _delimiter || ch == '\n') {
-          is.putback(ch);
-          break;
-        }
-        token += ch;
+    // Extraction failed on a token that is not a number.
+    is.clear(); // reset failbit
+    std::string token;
+    // Read until delimiter or newline
+    char ch;
+    while (is.get(ch)) {
+      if (ch == _delimiter || ch == '\n') {
+        is.putback(ch);
+        break;
       }
-      if (token == "NA" || token == "NaN" || token == "nan" || token == "?" || token.empty()) {
-        val = std::numeric_limits<T>::quiet_NaN();
-        return true;
-      }
-      throw std::runtime_error("invalid value '" + token + "' at row " +
-                               std::to_string(_num_rows + 1));
+      token += ch;
     }
-    return false;
+    if (_allow_missing && std::is_floating_point<T>::value &&
+        (token == "NA" || token == "NaN" || token == "nan" || token == "?" || token.empty())) {
+      val = std::numeric_limits<T>::quiet_NaN();
+      return true;
+    }
+    std::size_t const row = column_num == 0 ? _num_rows + 1 : _num_rows;
+    throw std::runtime_error("invalid value '" + token + "' at row " + std::to_string(row));
   };
 
   while (try_read_value(d)) {
@@ -287,6 +296,13 @@ template <typename T> void matrix<T>::read_from(std::istream &is) {
 
     // Peek to detect EOF before the next extraction attempt
     is.peek();
+  }
+
+  // A final row cut short at end of input (e.g. ending in a delimiter) leaves
+  // fewer values than rows * columns; reject it rather than index past the end.
+  if (buffer.size() != _num_rows * _num_columns) {
+    throw std::runtime_error("inconsistent number of columns at matrix row " +
+                             std::to_string(_num_rows));
   }
 
   // Convert buffer to valarray for slice-based operations (transpose)

@@ -15,6 +15,7 @@
 #include <mrmr/attribute_information.hpp>
 #include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/ksg_estimator.hpp>
+#include <mrmr/matrix.hpp>
 #include <mrmr/mi_policy.hpp>
 #include <random>
 #include <stdexcept>
@@ -61,11 +62,17 @@ public:
    * after the final colon; anything else is treated as part of the name.
    *
    * Discrete columns are discretized via TRUNCATE and compacted to [0, k).
-   * Continuous columns are stored as raw doubles.
+   * Continuous columns are stored as raw doubles. Every row must have exactly
+   * as many numeric fields as the header has names; missing values are not
+   * supported.
    *
    * @param is        Input stream.
    * @param delimiter Field separator (default tab).
    * @param ksg_k     KSG neighbor count for continuous MI (default 6).
+   * @throws std::runtime_error If the header newline is missing, a field is not
+   *                            a number, a row's field count differs from the
+   *                            header's, or a discrete column's truncated range
+   *                            is 255 or more.
    */
   mixed_dataset(std::istream &is, char delimiter = '\t', std::size_t ksg_k = 6);
 
@@ -78,6 +85,8 @@ public:
    * @param num_attr   Number of attributes.
    * @param names      Attribute names.
    * @param ksg_k      KSG neighbor count.
+   * @throws std::runtime_error If a discrete value is not finite or a discrete
+   *                            column's truncated range is 255 or more.
    */
   mixed_dataset(std::vector<column_type> col_types, std::vector<double> const &data,
                 std::size_t num_inst, std::size_t num_attr, std::vector<std::string> names = {},
@@ -208,9 +217,12 @@ inline void mixed_dataset::build_storage(std::vector<double> const &row_major) {
         }
       }
 
+      // Same limit as dataset<unsigned char>, whose largest value is the
+      // missing sentinel: at most 255 distinct values per discrete column.
       unsigned long range = static_cast<unsigned long>(maxv) - static_cast<unsigned long>(minv);
-      if (range > 255) {
-        throw std::runtime_error("discrete column '" + _names[attr] + "' range exceeds 255");
+      if (range >= 255) {
+        throw std::runtime_error("discrete column '" + _names[attr] + "' range (" +
+                                 std::to_string(range) + ") must be less than 255");
       }
 
       // Translate and compact
@@ -272,17 +284,23 @@ inline mixed_dataset::mixed_dataset(std::istream &is, char delimiter, std::size_
   is.imbue(std::locale(is.getloc(), new delimiter_ctype(delimiter)));
   parse_header(is);
 
-  // Read all values as doubles
-  std::vector<double> row_major;
-  double val;
-  while (is >> val) {
-    row_major.push_back(val);
+  // Read data row by row (matrix validates every row's field count and rejects
+  // non-numeric tokens). matrix<double> is row-major, as build_storage expects.
+  matrix<double> rows;
+  rows.set_delimiter(delimiter);
+  is >> rows;
+  if (rows.num_rows() > 0 && rows.num_columns() != _names.size()) {
+    throw std::runtime_error("data rows have " + std::to_string(rows.num_columns()) +
+                             " column(s) but the header names " + std::to_string(_names.size()));
   }
-  _num_instances = row_major.size() / _names.size();
-  if (_num_instances * _names.size() != row_major.size()) {
-    throw std::runtime_error("data size is not a multiple of attribute count");
-  }
+  _num_instances = rows.num_rows();
 
+  std::vector<double> row_major(_num_instances * _names.size());
+  for (std::size_t inst = 0; inst < _num_instances; ++inst) {
+    for (std::size_t attr = 0; attr < _names.size(); ++attr) {
+      row_major[inst * _names.size() + attr] = rows(inst, attr);
+    }
+  }
   build_storage(row_major);
   compute_statistics();
 }

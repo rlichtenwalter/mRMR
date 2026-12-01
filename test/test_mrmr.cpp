@@ -4,11 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
+#include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <mrmr/attribute_information.hpp>
 #include <mrmr/dataset.hpp>
@@ -21,6 +26,8 @@
 #include <mrmr/mixed_dataset.hpp>
 #endif
 #include <mrmr/mrmre.hpp>
+
+using Catch::Matchers::ContainsSubstring;
 
 // ============================================================================
 // attribute_information tests
@@ -348,6 +355,206 @@ TEST_CASE("count_missing identifies missing values per attribute", "[missing]") 
   REQUIRE(counts[1] == 2);
 }
 
+// ============================================================================
+// Input validation and value-domain tests
+// ============================================================================
+
+namespace {
+// Two-column text dataset: column `a` takes each value in [first, last]
+// once, column `b` alternates 0/1; `extra_row` is appended verbatim.
+std::string sequential_column_dataset(int first, int last, std::string const &extra_row = "") {
+  std::string str("a\tb\n");
+  for (int i = first; i <= last; ++i) {
+    str += std::to_string(i) + "\t" + std::to_string(i % 2) + "\n";
+  }
+  return str + extra_row;
+}
+} // namespace
+
+TEST_CASE("attribute_information counts 256 distinct values", "[attribute_information]") {
+  std::vector<unsigned char> values(256);
+  std::iota(values.begin(), values.end(), static_cast<unsigned char>(0));
+  attribute_information<unsigned char> ai(values.cbegin(), values.cend());
+  REQUIRE(ai.num_values() == 256);
+  REQUIRE_THAT(ai.entropy(), Catch::Matchers::WithinRel(8.0, 1e-12));
+}
+
+TEST_CASE("dataset accepts 255 distinct values and rejects 256", "[dataset]") {
+  using ds_t = dataset<unsigned char>;
+
+  SECTION("complete column with 255 distinct values loads") {
+    std::stringstream ss(sequential_column_dataset(0, 254));
+    ds_t ds(ss, ds_t::ROUND);
+    REQUIRE(ds.num_instances() == 255);
+    REQUIRE_THAT(ds.attribute_entropy(0), Catch::Matchers::WithinRel(std::log2(255.0), 1e-12));
+  }
+
+  SECTION("a range of 255 collides with the missing sentinel and is rejected") {
+    std::stringstream ss(sequential_column_dataset(0, 255));
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND), ContainsSubstring("range (255)"));
+  }
+
+  SECTION("an observed raw value of 255 is data, not missing") {
+    std::stringstream ss(sequential_column_dataset(200, 255));
+    ds_t ds(ss, ds_t::ROUND);
+    REQUIRE(ds.num_instances() == 56);
+    REQUIRE_THAT(ds.attribute_entropy(0), Catch::Matchers::WithinRel(std::log2(56.0), 1e-12));
+  }
+
+  SECTION("imputation never sees an observed value as missing") {
+    std::stringstream ss(sequential_column_dataset(0, 255));
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND, '\t', missing_strategy::IMPUTE_MODE),
+                        ContainsSubstring("range (255)"));
+  }
+
+  SECTION("in-memory construction rejects 256 distinct values") {
+    std::vector<int> data(256);
+    std::iota(data.begin(), data.end(), 0);
+    REQUIRE_THROWS_AS(ds_t(data, 256, 1), std::runtime_error);
+  }
+
+  SECTION("pairwise mode with 255 distinct values plus missing computes MI") {
+    // 255 observed values occupy indices 0..254 and the sentinel occupies
+    // 255, so the attribute has 256 histogram buckets.
+    std::stringstream ss(sequential_column_dataset(0, 254, "?\t1\n"));
+    ds_t ds(ss, ds_t::ROUND, '\t', missing_strategy::PAIRWISE);
+    REQUIRE(ds.num_instances() == 256);
+    REQUIRE_THAT(ds.mutual_information(0, 0), Catch::Matchers::WithinRel(std::log2(255.0), 1e-12));
+    REQUIRE_THAT(ds.mutual_information(0, 1), Catch::Matchers::WithinRel(1.0, 1e-2));
+  }
+}
+
+TEST_CASE("dataset rejects rows that disagree with the header", "[dataset]") {
+  using ds_t = dataset<unsigned char>;
+
+  SECTION("fewer data columns than header names") {
+    std::stringstream ss("a\tb\tc\n1\t2\n3\t4\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("header"));
+  }
+
+  SECTION("more data columns than header names") {
+    std::stringstream ss("a\tb\n1\t2\t3\n4\t5\t6\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("header"));
+  }
+
+  SECTION("final row ends in a delimiter at end of input") {
+    std::stringstream ss("a\tb\n1\t2\n3\t");
+    REQUIRE_THROWS_AS(ds_t(ss), std::runtime_error);
+  }
+}
+
+TEST_CASE("matrix rejects a truncated final row", "[matrix]") {
+  matrix<double> m;
+  std::stringstream ss("1\t2\n3\t");
+  REQUIRE_THROWS_WITH(ss >> m, ContainsSubstring("row 2"));
+}
+
+TEST_CASE("matrix rejects a non-numeric token when missing values are not allowed", "[matrix]") {
+  matrix<double> m;
+  std::stringstream ss("1\t2\nNA\t4\n5\t6\n");
+  REQUIRE_THROWS_WITH(ss >> m, ContainsSubstring("'NA'"));
+}
+
+TEST_CASE("dataset in-memory constructor discretizes the source values", "[dataset]") {
+  using ds_t = dataset<unsigned char>;
+  std::vector<double> data = {2.6, 2.4, 3.0, 0.2};
+
+  SECTION("ROUND") {
+    ds_t ds(data, 4, 1, false, {}, ds_t::ROUND);
+    // round -> 3 2 3 0 -> compacted 2 1 2 0
+    REQUIRE(ds(0, 0) == 2);
+    REQUIRE(ds(0, 1) == 1);
+    REQUIRE(ds(0, 2) == 2);
+    REQUIRE(ds(0, 3) == 0);
+  }
+
+  SECTION("FLOOR") {
+    ds_t ds(data, 4, 1, false, {}, ds_t::FLOOR);
+    // floor -> 2 2 3 0 -> compacted 1 1 2 0
+    REQUIRE(ds(0, 0) == 1);
+    REQUIRE(ds(0, 1) == 1);
+    REQUIRE(ds(0, 2) == 2);
+    REQUIRE(ds(0, 3) == 0);
+  }
+
+  SECTION("negative values") {
+    std::vector<double> negative = {-3.0, -1.0, -3.0, 4.0};
+    ds_t ds(negative, 4, 1);
+    REQUIRE(ds(0, 0) == 0);
+    REQUIRE(ds(0, 1) == 1);
+    REQUIRE(ds(0, 2) == 0);
+    REQUIRE(ds(0, 3) == 2);
+  }
+
+  SECTION("values beyond the storage type are rejected, not wrapped") {
+    std::vector<double> wide = {0.0, 1000.0};
+    REQUIRE_THROWS_AS(ds_t(wide, 2, 1), std::runtime_error);
+  }
+
+  SECTION("MI matches the stream constructor") {
+    std::vector<int> ints = {0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1};
+    ds_t from_vector(ints, 6, 3);
+    std::stringstream ss(
+        "class\tattr1\tattr2\n0\t0\t1\n0\t1\t1\n0\t0\t0\n1\t1\t1\n1\t0\t1\n1\t1\t1\n");
+    ds_t from_stream(ss);
+    REQUIRE(from_vector.mutual_information(0, 2) == from_stream.mutual_information(0, 2));
+  }
+}
+
+TEST_CASE("dataset_view MI uses the view's own marginals", "[mrmre]") {
+  // X has P(1) = 1/8 in the source. The view over instances {0,1,2,3,7,7,7,7}
+  // has P(1) = 1/2, so MI(X; X) on the view must equal the view's H(X) = 1 bit.
+  std::stringstream ss("x\ty\n0\t0\n0\t0\n0\t0\n0\t0\n0\t1\n0\t1\n0\t1\n1\t1\n");
+  dataset<unsigned char> ds(ss);
+  dataset_view<unsigned char> view(ds, {0, 1, 2, 3, 7, 7, 7, 7});
+
+  REQUIRE_THAT(view.attribute_entropy(0), Catch::Matchers::WithinRel(1.0, 1e-12));
+  REQUIRE_THAT(view.mutual_information(0, 0), Catch::Matchers::WithinRel(1.0, 1e-12));
+  // MI never exceeds either marginal entropy
+  REQUIRE(view.mutual_information(0, 1) <= view.attribute_entropy(0) + 1e-12);
+  REQUIRE(view.mutual_information(0, 1) <= view.attribute_entropy(1) + 1e-12);
+
+  SECTION("an identity view reproduces the source") {
+    dataset_view<unsigned char> identity(ds, {0, 1, 2, 3, 4, 5, 6, 7});
+    REQUIRE_THAT(identity.mutual_information(0, 1),
+                 Catch::Matchers::WithinRel(ds.mutual_information(0, 1), 1e-12));
+  }
+}
+
+TEST_CASE("dataset_view honors pairwise missing-value mode", "[mrmre][missing]") {
+  using ds_t = dataset<unsigned char>;
+  std::stringstream ss("c\ta\tb\n0\t0\t1\n1\t1\t?\n0\t0\t0\n1\t1\t1\n?\t0\t0\n1\t?\t1\n0\t0\t0\n");
+  ds_t ds(ss, ds_t::ROUND, '\t', missing_strategy::PAIRWISE);
+
+  SECTION("an identity view reproduces the source's pairwise MI") {
+    dataset_view<unsigned char> identity(ds, {0, 1, 2, 3, 4, 5, 6});
+    for (std::size_t i = 0; i < ds.num_attributes(); ++i) {
+      for (std::size_t j = 0; j < ds.num_attributes(); ++j) {
+        REQUIRE_THAT(identity.mutual_information(i, j),
+                     Catch::Matchers::WithinAbs(ds.mutual_information(i, j), 1e-12));
+      }
+    }
+  }
+
+  SECTION("a weighted view skips missing pairs") {
+    dataset_view<unsigned char> weighted(ds, {0, 1, 2, 3, 4, 5, 6}, {},
+                                         {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0});
+    REQUIRE_THAT(weighted.mutual_information(0, 2),
+                 Catch::Matchers::WithinAbs(ds.mutual_information(0, 2), 1e-12));
+  }
+
+  SECTION("bootstrap ensemble runs") {
+    auto result = mrmre(ds, 0, 2, 5, mrmre_method::BOOTSTRAP, 7);
+    REQUIRE(result.solutions.size() == 5);
+  }
+
+  SECTION("stratified bootstrap keeps instances whose class is missing") {
+    std::mt19937 gen(3);
+    auto view = dataset_view<unsigned char>::stratified_bootstrap(ds, 0, gen);
+    REQUIRE(view.num_instances() == ds.num_instances());
+  }
+}
+
 #ifdef MRMR_HAS_CONTINUOUS
 
 // ============================================================================
@@ -611,6 +818,97 @@ TEST_CASE("KSG sort cache returns consistent results across repeated calls", "[c
 
   REQUIRE(mi_ab_1 == mi_ab_2);
   (void)mi_ac; // used to exercise cache, value not checked
+}
+
+TEST_CASE("ksg_mi and ross_mixed_mi see new contents of a reused buffer", "[continuous]") {
+  std::size_t const n = 2000;
+  std::mt19937 gen(1);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  double const rho = 0.9;
+  std::vector<double> x(n), y(n), z(n);
+  std::vector<unsigned char> label(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = norm(gen);
+    y[i] = rho * x[i] + std::sqrt(1 - rho * rho) * norm(gen);
+    z[i] = 5.0 * norm(gen) + 100.0;
+    label[i] = x[i] > 0 ? 1 : 0;
+  }
+
+  SECTION("ksg_mi") {
+    std::vector<double> buffer = z;
+    (void)ksg_mi(buffer.data(), y.data(), n, 6);
+    buffer = x; // same allocation, new contents
+    std::vector<double> const fresh = x;
+    double const reused = ksg_mi(buffer.data(), y.data(), n, 6);
+    double const expected = ksg_mi(fresh.data(), y.data(), n, 6);
+    REQUIRE(reused == expected);
+  }
+
+  SECTION("ross_mixed_mi") {
+    std::vector<double> buffer = z;
+    (void)ross_mixed_mi(label.data(), buffer.data(), n, 6);
+    buffer = x;
+    std::vector<double> const fresh = x;
+    double const reused = ross_mixed_mi(label.data(), buffer.data(), n, 6);
+    double const expected = ross_mixed_mi(label.data(), fresh.data(), n, 6);
+    REQUIRE(reused == expected);
+  }
+}
+
+TEST_CASE("continuous_dataset rejects malformed rows", "[continuous]") {
+  SECTION("non-numeric token") {
+    std::stringstream ss("a\tb\n1\t2\n3\t4\nNA\t5\n6\t7\n8\t9\n");
+    REQUIRE_THROWS_WITH(continuous_dataset<double>(ss), ContainsSubstring("'NA'"));
+  }
+
+  SECTION("ragged rows") {
+    std::stringstream ss("a\tb\n1\t2\n3\n4\t5\n6\n");
+    REQUIRE_THROWS_AS(continuous_dataset<double>(ss), std::runtime_error);
+  }
+
+  SECTION("row width differs from header") {
+    std::stringstream ss("a\tb\tc\n1\t2\n3\t4\n");
+    REQUIRE_THROWS_WITH(continuous_dataset<double>(ss), ContainsSubstring("header"));
+  }
+
+  SECTION("well-formed input still parses") {
+    std::stringstream ss("a\tb\n1\t2\n3\t4.5\n");
+    continuous_dataset<double> ds(ss);
+    REQUIRE(ds.num_instances() == 2);
+    REQUIRE(ds(1, 1) == 4.5);
+  }
+}
+
+TEST_CASE("mixed_dataset rejects malformed rows", "[mixed]") {
+  SECTION("non-numeric token") {
+    std::stringstream ss("a:continuous\tb:continuous\n1\t2\n3\t4\nNA\t5\n6\t7\n8\t9\n");
+    REQUIRE_THROWS_WITH(mixed_dataset(ss), ContainsSubstring("'NA'"));
+  }
+
+  SECTION("ragged rows") {
+    std::stringstream ss("a\tb:continuous\n1\t2\n3\n4\t5\n6\n");
+    REQUIRE_THROWS_AS(mixed_dataset(ss), std::runtime_error);
+  }
+
+  SECTION("row width differs from header") {
+    std::stringstream ss("a\tb\tc\n1\t2\n3\t4\n");
+    REQUIRE_THROWS_WITH(mixed_dataset(ss), ContainsSubstring("header"));
+  }
+}
+
+TEST_CASE("mixed_dataset discrete columns reject a range of 255", "[mixed]") {
+  std::vector<double> data;
+  for (int i = 0; i < 256; ++i) {
+    data.push_back(i);
+    data.push_back(i % 3);
+  }
+  REQUIRE_THROWS_WITH(
+      mixed_dataset({column_type::DISCRETE, column_type::DISCRETE}, data, 256, 2, {}, 6),
+      ContainsSubstring("range"));
+
+  data.resize(255 * 2); // 0..254 fits
+  mixed_dataset ok({column_type::DISCRETE, column_type::DISCRETE}, data, 255, 2, {}, 6);
+  REQUIRE_THAT(ok.attribute_entropy(0), Catch::Matchers::WithinRel(std::log2(255.0), 1e-12));
 }
 
 #endif // MRMR_HAS_CONTINUOUS
