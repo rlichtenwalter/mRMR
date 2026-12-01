@@ -11,9 +11,7 @@
 #include <cstddef>
 #include <iostream>
 #include <limits>
-#include <locale>
 #include <mrmr/attribute_information.hpp>
-#include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/ksg_estimator.hpp>
 #include <mrmr/matrix.hpp>
 #include <mrmr/mi_policy.hpp>
@@ -131,7 +129,7 @@ public:
 private:
   friend mixed_dataset bootstrap_resample(mixed_dataset const &, std::mt19937 &);
 
-  void parse_header(std::istream &is);
+  void parse_header(std::istream &is, char delimiter);
   void build_storage(std::vector<double> const &row_major);
   void compute_statistics();
 
@@ -151,6 +149,11 @@ private:
   // Number of codes each discrete column was compacted to at construction, so
   // codes are in [0, count). A bootstrap sample inherits its source's counts.
   std::vector<std::size_t> _discrete_code_count;
+  // Marginal probability of each code, per discrete column, indexed by code.
+  // attribute_information's pdf is indexed by dense bucket, which lines up with
+  // the codes only while every code is present; a bootstrap sample may lack
+  // some, so mutual_information() reads marginals from this table instead.
+  std::vector<std::vector<double>> _discrete_code_probability;
 
   // Continuous storage: column-major double, one column per continuous attribute
   std::vector<std::size_t> _continuous_col_index;
@@ -162,10 +165,8 @@ private:
 // Implementation
 // ============================================================================
 
-inline void mixed_dataset::parse_header(std::istream &is) {
-  std::string token;
-  while (is.good() && is.peek() != '\n') {
-    is >> token;
+inline void mixed_dataset::parse_header(std::istream &is, char delimiter) {
+  for (auto const &token : detail::read_header(is, delimiter)) {
 
     // Parse name:type — only recognize 'discrete' or 'continuous' after final colon
     auto colon_pos = token.rfind(':');
@@ -184,9 +185,6 @@ inline void mixed_dataset::parse_header(std::istream &is) {
     // No recognized type annotation — default to discrete
     _names.push_back(token);
     _col_types.push_back(column_type::DISCRETE);
-  }
-  if (is.peek() != '\n') {
-    throw std::runtime_error("missing required newline after header");
   }
 }
 
@@ -266,6 +264,28 @@ inline void mixed_dataset::compute_statistics() {
   for (auto const &col : _discrete_cols) {
     _discrete_info.emplace_back(col.begin(), col.end());
   }
+  // Per-code marginals. When a column's codes are dense (every code present,
+  // as in any non-resampled dataset) they are attribute_information's own
+  // values, copied in O(k); only a column with gaps needs a counting pass,
+  // which computes count / n exactly as attribute_information does.
+  _discrete_code_probability.assign(_discrete_cols.size(), {});
+  for (std::size_t c = 0; c < _discrete_cols.size(); ++c) {
+    auto &by_code = _discrete_code_probability[c];
+    by_code.resize(_discrete_code_count[c]);
+    if (_discrete_info[c].num_values() == _discrete_code_count[c]) {
+      for (std::size_t v = 0; v < by_code.size(); ++v) {
+        by_code[v] = _discrete_info[c].marginal_probability(static_cast<discrete_value_type>(v));
+      }
+      continue;
+    }
+    std::vector<std::size_t> counts(by_code.size(), 0);
+    for (auto v : _discrete_cols[c]) {
+      ++counts[v];
+    }
+    for (std::size_t v = 0; v < counts.size(); ++v) {
+      by_code[v] = static_cast<double>(counts[v]) / static_cast<double>(_num_instances);
+    }
+  }
 
   // Continuous: check variation
   _continuous_has_variation.clear();
@@ -286,26 +306,18 @@ inline void mixed_dataset::compute_statistics() {
 
 inline mixed_dataset::mixed_dataset(std::istream &is, char delimiter, std::size_t ksg_k)
     : _ksg_k(ksg_k) {
-  is.imbue(std::locale(is.getloc(), new delimiter_ctype(delimiter)));
-  parse_header(is);
+  parse_header(is, delimiter);
 
-  // Read data row by row (matrix validates every row's field count and rejects
-  // non-numeric tokens). matrix<double> is row-major, as build_storage expects.
-  matrix<double> rows;
-  rows.set_delimiter(delimiter);
-  is >> rows;
-  if (rows.num_rows() > 0 && rows.num_columns() != _names.size()) {
-    throw std::runtime_error("data rows have " + std::to_string(rows.num_columns()) +
-                             " column(s) but the header names " + std::to_string(_names.size()));
+  // Rows are split like the header and parsed straight into the row-major
+  // buffer build_storage expects (detail::read_rows validates every row's field
+  // count against the header and rejects non-numeric tokens).
+  std::vector<double> row_major;
+  auto const [rows, columns] = detail::read_rows(is, delimiter, false, _names.size(), row_major);
+  (void)columns; // equals _names.size() whenever rows > 0
+  if (rows == 0) {
+    throw std::runtime_error("no data rows after the header");
   }
-  _num_instances = rows.num_rows();
-
-  std::vector<double> row_major(_num_instances * _names.size());
-  for (std::size_t inst = 0; inst < _num_instances; ++inst) {
-    for (std::size_t attr = 0; attr < _names.size(); ++attr) {
-      row_major[inst * _names.size() + attr] = rows(inst, attr);
-    }
-  }
+  _num_instances = rows;
   build_storage(row_major);
   compute_statistics();
 }
@@ -358,35 +370,42 @@ inline double mixed_dataset::mutual_information(std::size_t attr1, std::size_t a
 
     // Size the joint histogram by each column's code range, not by the number
     // of values present: a bootstrap sample keeps the source's codes and may
-    // lack some of them (see bootstrap_resample in mrmre.hpp). The marginals
-    // are the joint's row and column sums, so absent codes are simply empty;
-    // for a dataset that holds every code they equal the precomputed ones.
+    // lack some of them (see bootstrap_resample in mrmre.hpp). Marginals are
+    // this dataset's own per-code probabilities (absent codes have none), so a
+    // sample uses its own distribution and a full dataset gets the same values
+    // as attribute_information's.
     std::size_t const k1 = _discrete_code_count[_discrete_col_index[attr1]];
     std::size_t const k2 = _discrete_code_count[_discrete_col_index[attr2]];
-    std::vector<std::size_t> scratch(k1 * k2, 0);
-    for (std::size_t i = 0; i < _num_instances; ++i) {
-      ++scratch[col1[i] * k2 + col2[i]];
+
+    // Per-thread joint histogram, intentionally leaked and reused across calls
+    // (the pattern and rationale of compute_mi in mi_policy.hpp); only the
+    // k1 * k2 cells in use are cleared.
+    static thread_local auto *scratch_ptr = new std::vector<std::size_t>();
+    auto &scratch = *scratch_ptr;
+    if (scratch.size() < k1 * k2) {
+      scratch.resize(k1 * k2);
     }
-    std::vector<std::size_t> row_counts(k1, 0);
-    std::vector<std::size_t> column_counts(k2, 0);
-    for (std::size_t i = 0; i < k1; ++i) {
-      for (std::size_t j = 0; j < k2; ++j) {
-        row_counts[i] += scratch[i * k2 + j];
-        column_counts[j] += scratch[i * k2 + j];
-      }
+    std::fill_n(scratch.begin(), k1 * k2, std::size_t{0});
+    // Locals, not members: a size_t store into the histogram could otherwise
+    // alias _num_instances and force a reload of the bound every iteration.
+    std::size_t *const histogram = scratch.data();
+    discrete_value_type const *const codes1 = col1.data();
+    discrete_value_type const *const codes2 = col2.data();
+    std::size_t const n = _num_instances;
+    for (std::size_t i = 0; i < n; ++i) {
+      ++histogram[codes1[i] * k2 + codes2[i]];
     }
 
-    auto const n = static_cast<double>(_num_instances);
-    double inv_n = 1.0 / n;
+    double const *const marginal1 = _discrete_code_probability[_discrete_col_index[attr1]].data();
+    double const *const marginal2 = _discrete_code_probability[_discrete_col_index[attr2]].data();
+    double inv_n = 1.0 / static_cast<double>(n);
     double mi = 0.0;
     for (std::size_t i = 0; i < k1; ++i) {
       for (std::size_t j = 0; j < k2; ++j) {
-        std::size_t count = scratch[i * k2 + j];
+        std::size_t count = histogram[i * k2 + j];
         if (count != 0) {
           double jp = static_cast<double>(count) * inv_n;
-          double mi_val = static_cast<double>(row_counts[i]) / n;
-          double mj_val = static_cast<double>(column_counts[j]) / n;
-          mi += jp * std::log2(jp / (mi_val * mj_val));
+          mi += jp * std::log2(jp / (marginal1[i] * marginal2[j]));
         }
       }
     }

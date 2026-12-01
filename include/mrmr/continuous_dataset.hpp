@@ -12,8 +12,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <locale>
-#include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/ksg_estimator.hpp>
 #include <mrmr/matrix.hpp>
 #include <stdexcept>
@@ -124,34 +122,24 @@ private:
 template <typename FloatT>
 continuous_dataset<FloatT>::continuous_dataset(std::istream &is, char delimiter, std::size_t ksg_k)
     : _ksg_k(ksg_k) {
-  is.imbue(std::locale(is.getloc(), new delimiter_ctype(delimiter)));
-
-  // Read header
-  std::string name;
-  while (is.good() && is.peek() != '\n') {
-    is >> name;
-    _names.push_back(name);
-  }
-  if (is.peek() != '\n') {
-    throw std::runtime_error("missing required newline after header");
-  }
-
-  // Read data row by row (matrix validates every row's field count and rejects
-  // non-numeric tokens), then transpose to column-major
-  matrix<FloatT> rows;
-  rows.set_delimiter(delimiter);
-  is >> rows;
+  // Header and rows are split by the same rules (detail::read_header /
+  // read_rows, which validate every row's field count against the header and
+  // reject non-numeric tokens). Rows go straight into a row-major buffer, then
+  // are transposed to column-major.
+  _names = detail::read_header(is, delimiter);
   std::size_t n_attr = _names.size();
-  if (rows.num_rows() > 0 && rows.num_columns() != n_attr) {
-    throw std::runtime_error("data rows have " + std::to_string(rows.num_columns()) +
-                             " column(s) but the header names " + std::to_string(n_attr));
+  std::vector<FloatT> row_major;
+  auto const [rows, columns] = detail::read_rows(is, delimiter, false, n_attr, row_major);
+  (void)columns; // equals n_attr whenever rows > 0
+  if (rows == 0) {
+    throw std::runtime_error("no data rows after the header");
   }
-  _num_instances = rows.num_rows();
+  _num_instances = rows;
 
   _data.resize(n_attr * _num_instances);
   for (std::size_t inst = 0; inst < _num_instances; ++inst) {
     for (std::size_t attr = 0; attr < n_attr; ++attr) {
-      _data[attr * _num_instances + inst] = rows(inst, attr);
+      _data[attr * _num_instances + inst] = row_major[inst * n_attr + attr];
     }
   }
 

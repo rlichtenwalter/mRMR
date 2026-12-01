@@ -10,9 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <locale>
 #include <mrmr/attribute_information.hpp>
-#include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/matrix.hpp>
 #include <mrmr/mi_policy.hpp>
 #include <mrmr/missing.hpp>
@@ -347,29 +345,23 @@ dataset<T>::dataset() : _data(0, 0), _delimiter('\t'), _use_pairwise_mi(false) {
 template <typename T>
 dataset<T>::dataset(std::istream &is, discretization_method dm, char delimiter, missing_strategy ms)
     : _delimiter(delimiter), _use_pairwise_mi(ms == missing_strategy::PAIRWISE) {
-  // the pointer below is managed via the library interface
-  is.imbue(std::locale(is.getloc(), new delimiter_ctype(_delimiter)));
+  // read header line with attribute names (split exactly like data rows)
+  _names = detail::read_header(is, _delimiter);
 
-  // read header line with attribute names
-  std::string name;
-  while (is.good() && is.peek() != '\n') {
-    is >> name;
-    _names.push_back(name);
-  }
-  if (is.peek() != '\n') {
-    throw std::runtime_error("missing required newline after header");
-  }
-
-  // read data matrix — always allow missing token parsing so the full file is
+  // read data rows — always allow missing token parsing so the full file is
   // read even when the strategy is ERROR (error is reported during discretization)
-  matrix<fptype> temp;
-  temp.set_delimiter(_delimiter);
-  temp.set_allow_missing(true);
-  is >> temp;
-  if (temp.num_rows() > 0 && temp.num_columns() != _names.size()) {
-    throw std::runtime_error("data rows have " + std::to_string(temp.num_columns()) +
-                             " column(s) but the header names " + std::to_string(_names.size()));
+  std::vector<fptype> row_major;
+  auto const [rows, columns] = detail::read_rows(is, _delimiter, true, _names.size(), row_major);
+  if (rows == 0) {
+    throw std::runtime_error("no data rows after the header");
   }
+  matrix<fptype> temp(rows, columns);
+  for (std::size_t inst = 0; inst < rows; ++inst) {
+    for (std::size_t attr = 0; attr < columns; ++attr) {
+      temp(inst, attr) = row_major[inst * columns + attr];
+    }
+  }
+  row_major = std::vector<fptype>(); // release before discretization allocates
 
   transpose_and_discretize(temp, dm, ms);
 

@@ -482,6 +482,51 @@ TEST_CASE("dataset rejects rows that disagree with the header", "[dataset]") {
   }
 }
 
+TEST_CASE("dataset header is split like data rows", "[dataset]") {
+  using ds_t = dataset<unsigned char>;
+
+  SECTION("trailing delimiter on the header is an empty name") {
+    std::stringstream ss("a\tb\t\n1\t2\t3\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("empty attribute name"));
+  }
+
+  SECTION("adjacent delimiters in the header enclose an empty name") {
+    std::stringstream ss("a\t\tb\n1\t2\t3\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("empty attribute name"));
+  }
+
+  SECTION("trailing delimiter on header and rows") {
+    std::stringstream ss("a\tb\t\n1\t2\t\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("empty attribute name"));
+  }
+
+  SECTION("trailing delimiter on rows only is an extra field") {
+    std::stringstream ss("a\tb\n1\t2\t\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("header"));
+  }
+
+  SECTION("header-only input is rejected") {
+    std::stringstream ss("a\tb\n");
+    REQUIRE_THROWS_WITH(ds_t(ss), ContainsSubstring("no data rows"));
+    std::stringstream no_newline("a\tb");
+    REQUIRE_THROWS_WITH(ds_t(no_newline), ContainsSubstring("no data rows"));
+  }
+
+  SECTION("CRLF line endings load") {
+    std::stringstream ss("a\tb\r\n1\t2\r\n3\t4\r\n");
+    ds_t ds(ss);
+    REQUIRE(ds.num_instances() == 2);
+    REQUIRE(ds.attribute_name(1) == "b");
+    REQUIRE(ds(1, 1) == 1);
+  }
+
+  SECTION("names keep their other characters") {
+    std::stringstream ss("first name,second\n1,2\n3,4\n");
+    ds_t ds(ss, ds_t::ROUND, ',');
+    REQUIRE(ds.attribute_name(0) == "first name");
+  }
+}
+
 TEST_CASE("an empty field is a missing value", "[dataset][missing]") {
   using ds_t = dataset<unsigned char>;
 
@@ -517,6 +562,13 @@ TEST_CASE("matrix field parsing", "[matrix]") {
   SECTION("a newline after a trailing delimiter ends the row") {
     std::stringstream ss("1\t2\t3\n1\t\n2\t3\n");
     REQUIRE_THROWS_AS(ss >> m, std::runtime_error);
+  }
+
+  SECTION("one trailing carriage return per line is stripped") {
+    std::stringstream ss("1\t2\r\n3\t4\r\n");
+    ss >> m;
+    REQUIRE(m.num_rows() == 2);
+    REQUIRE(m(1, 1) == 4.0);
   }
 
   SECTION("blank lines between rows are skipped") {
@@ -985,6 +1037,46 @@ TEST_CASE("continuous_dataset rejects malformed rows", "[continuous]") {
     continuous_dataset<double> ds(ss);
     REQUIRE(ds.num_instances() == 2);
     REQUIRE(ds(1, 1) == 4.5);
+  }
+}
+
+TEST_CASE("continuous and mixed headers are split like data rows", "[continuous][mixed]") {
+  SECTION("empty names") {
+    for (char const *text : {"a\tb\t\n1\t2\t3\n", "a\t\tb\n1\t2\t3\n", "a\tb\t\n1\t2\t\n"}) {
+      std::stringstream c(text);
+      REQUIRE_THROWS_WITH(continuous_dataset<double>(c), ContainsSubstring("empty attribute name"));
+      std::stringstream m(text);
+      REQUIRE_THROWS_WITH(mixed_dataset(m), ContainsSubstring("empty attribute name"));
+    }
+  }
+
+  SECTION("trailing delimiter on rows only") {
+    std::stringstream c("a\tb\n1\t2\t\n");
+    REQUIRE_THROWS_WITH(continuous_dataset<double>(c), ContainsSubstring("header"));
+    std::stringstream m("a\tb\n1\t2\t\n");
+    REQUIRE_THROWS_WITH(mixed_dataset(m), ContainsSubstring("header"));
+  }
+
+  SECTION("header-only input is rejected") {
+    std::stringstream c("a\tb\n");
+    REQUIRE_THROWS_WITH(continuous_dataset<double>(c), ContainsSubstring("no data rows"));
+    std::stringstream m("a:continuous\tb\n");
+    REQUIRE_THROWS_WITH(mixed_dataset(m), ContainsSubstring("no data rows"));
+  }
+
+  SECTION("CRLF line endings load, including type annotations") {
+    std::stringstream c("a\tb\r\n1\t2\r\n3\t4.5\r\n");
+    continuous_dataset<double> cds(c);
+    REQUIRE(cds.num_instances() == 2);
+    REQUIRE(cds.attribute_name(1) == "b");
+    REQUIRE(cds(1, 1) == 4.5);
+
+    std::stringstream m("a:continuous\tb:discrete\r\n1.5\t2\r\n3\t4\r\n");
+    mixed_dataset mds(m);
+    REQUIRE(mds.num_instances() == 2);
+    REQUIRE(mds.type_of(0) == column_type::CONTINUOUS);
+    REQUIRE(mds.type_of(1) == column_type::DISCRETE);
+    REQUIRE(mds.attribute_name(1) == "b");
   }
 }
 

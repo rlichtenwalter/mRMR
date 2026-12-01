@@ -16,8 +16,146 @@
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #include <valarray>
 #include <vector>
+
+namespace detail {
+
+/** @brief Drop one trailing carriage return, so CRLF line endings load. */
+inline std::string_view strip_cr(std::string_view line) {
+  if (!line.empty() && line.back() == '\r') {
+    line.remove_suffix(1);
+  }
+  return line;
+}
+
+/**
+ * @brief Split one line into fields.
+ *
+ * Every delimiter separates two fields, whichever character it is (space
+ * included), so repeated delimiters, or a delimiter at the start or end of the
+ * line, enclose empty fields. Runs of delimiters are never collapsed. The views
+ * in @p fields refer into @p line.
+ */
+inline void split_fields(std::string_view line, char delimiter,
+                         std::vector<std::string_view> &fields) {
+  fields.clear();
+  std::size_t start = 0;
+  while (true) {
+    auto const end = line.find(delimiter, start);
+    if (end == std::string_view::npos) {
+      fields.push_back(line.substr(start));
+      return;
+    }
+    fields.push_back(line.substr(start, end - start));
+    start = end + 1;
+  }
+}
+
+/**
+ * @brief Read and split the header line of a delimited file.
+ *
+ * The header is split exactly like a data row (split_fields), after dropping
+ * one trailing carriage return.
+ *
+ * @throws std::runtime_error If there is no header line or a name is empty.
+ */
+inline std::vector<std::string> read_header(std::istream &is, char delimiter) {
+  std::string line;
+  if (!std::getline(is, line)) {
+    throw std::runtime_error("missing header line");
+  }
+  std::vector<std::string_view> fields;
+  split_fields(strip_cr(line), delimiter, fields);
+  std::vector<std::string> names;
+  names.reserve(fields.size());
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    if (fields[i].empty()) {
+      throw std::runtime_error("empty attribute name in header column " + std::to_string(i + 1));
+    }
+    names.emplace_back(fields[i]);
+  }
+  return names;
+}
+
+/**
+ * @brief Parse delimited data rows, appending values row-major to @p out.
+ *
+ * One line is one row: fields are split by split_fields after dropping one
+ * trailing carriage return, a newline always ends the row, and lines with no
+ * characters are skipped. Missing-value tokens (NA, NaN, nan, ?, empty field)
+ * become quiet NaN when @p allow_missing is set for floating-point T; any
+ * other token that is not a complete, finite number throws.
+ *
+ * @param expected_columns Required field count per row (the header's), or 0 to
+ *                         take it from the first row.
+ * @return {rows, columns}.
+ * @throws std::runtime_error On a bad token or a row with the wrong field count.
+ */
+template <typename T>
+std::pair<std::size_t, std::size_t> read_rows(std::istream &is, char delimiter, bool allow_missing,
+                                              std::size_t expected_columns, std::vector<T> &out) {
+  std::size_t rows = 0;
+  std::size_t columns = expected_columns;
+
+  auto parse_field = [&](std::string_view field, std::size_t column) -> T {
+    bool const missing_token =
+        field.empty() || field == "NA" || field == "NaN" || field == "nan" || field == "?";
+    if (missing_token && allow_missing && std::is_floating_point<T>::value) {
+      return std::numeric_limits<T>::quiet_NaN();
+    }
+    if (field.empty()) {
+      throw std::runtime_error("empty field at row " + std::to_string(rows) + ", column " +
+                               std::to_string(column + 1));
+    }
+    // std::from_chars does not accept a leading '+'; operator>> did.
+    std::string_view digits = field;
+    if (digits.size() > 1 && digits.front() == '+' && digits[1] != '+' && digits[1] != '-') {
+      digits.remove_prefix(1);
+    }
+    T value{};
+    auto const [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    bool valid = ec == std::errc() && end == digits.data() + digits.size();
+    if constexpr (std::is_floating_point<T>::value) {
+      valid = valid && std::isfinite(value);
+    }
+    if (!valid) {
+      throw std::runtime_error("invalid value '" + std::string(field) + "' at row " +
+                               std::to_string(rows) + ", column " + std::to_string(column + 1));
+    }
+    return value;
+  };
+
+  std::string line;
+  std::vector<std::string_view> fields;
+  while (std::getline(is, line)) {
+    auto const content = strip_cr(line);
+    if (content.empty()) {
+      continue;
+    }
+    ++rows;
+    split_fields(content, delimiter, fields);
+    if (columns == 0) {
+      columns = fields.size();
+    } else if (fields.size() != columns) {
+      if (expected_columns != 0) {
+        throw std::runtime_error("row " + std::to_string(rows) + " has " +
+                                 std::to_string(fields.size()) +
+                                 " column(s) but the header names " + std::to_string(columns));
+      }
+      throw std::runtime_error("inconsistent number of columns at matrix row " +
+                               std::to_string(rows) + " (" + std::to_string(fields.size()) +
+                               " instead of " + std::to_string(columns) + ")");
+    }
+    for (std::size_t c = 0; c < fields.size(); ++c) {
+      out.push_back(parse_field(fields[c], c));
+    }
+  }
+  return {rows, rows == 0 ? 0 : columns};
+}
+
+} // namespace detail
 
 /**
  * @brief A dense, row-major two-dimensional matrix backed by std::valarray.
@@ -230,75 +368,13 @@ template <typename T> void matrix<T>::write_to(std::ostream &os) const {
 }
 
 template <typename T> void matrix<T>::read_from(std::istream &is) {
-  // Parse delimited matrix from stream, one line per row. Dimensions are
-  // determined from the data. Within a line every delimiter separates two
-  // fields, so adjacent delimiters (or a delimiter at either end of the line)
-  // enclose an empty field, and a newline always ends the row. Lines with no
-  // characters at all are skipped. Uses vector for efficient dynamic growth,
-  // converts to valarray at end.
+  // Parsing is shared with the dataset loaders (detail::read_rows). Uses a
+  // vector for efficient dynamic growth, converts to valarray at end.
   std::vector<T> buffer;
   buffer.reserve(256);
-  _num_rows = 0;
-  _num_columns = 0;
-
-  // Missing-value tokens (NA, NaN, nan, ?, empty field) become quiet NaN when
-  // _allow_missing is set for floating-point T; any other token that is not a
-  // complete, finite number throws.
-  auto parse_field = [this](std::string_view field, std::size_t column) -> T {
-    bool const missing_token =
-        field.empty() || field == "NA" || field == "NaN" || field == "nan" || field == "?";
-    if (missing_token && _allow_missing && std::is_floating_point<T>::value) {
-      return std::numeric_limits<T>::quiet_NaN();
-    }
-    if (field.empty()) {
-      throw std::runtime_error("empty field at row " + std::to_string(_num_rows) + ", column " +
-                               std::to_string(column + 1));
-    }
-    // std::from_chars does not accept a leading '+'; operator>> did.
-    std::string_view digits = field;
-    if (digits.size() > 1 && digits.front() == '+' && digits[1] != '+' && digits[1] != '-') {
-      digits.remove_prefix(1);
-    }
-    T value{};
-    auto const [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-    bool valid = ec == std::errc() && end == digits.data() + digits.size();
-    if constexpr (std::is_floating_point<T>::value) {
-      valid = valid && std::isfinite(value);
-    }
-    if (!valid) {
-      throw std::runtime_error("invalid value '" + std::string(field) + "' at row " +
-                               std::to_string(_num_rows) + ", column " +
-                               std::to_string(column + 1));
-    }
-    return value;
-  };
-
-  std::string line;
-  while (std::getline(is, line)) {
-    if (line.empty()) {
-      continue;
-    }
-    ++_num_rows;
-    std::size_t column = 0;
-    std::size_t start = 0;
-    while (true) {
-      auto const end = line.find(_delimiter, start);
-      auto const stop = end == std::string::npos ? line.size() : end;
-      buffer.push_back(parse_field(std::string_view(line).substr(start, stop - start), column));
-      ++column;
-      if (end == std::string::npos) {
-        break;
-      }
-      start = end + 1;
-    }
-    if (_num_rows == 1) {
-      _num_columns = column;
-    } else if (column != _num_columns) {
-      throw std::runtime_error("inconsistent number of columns at matrix row " +
-                               std::to_string(_num_rows) + " (" + std::to_string(column) +
-                               " instead of " + std::to_string(_num_columns) + ")");
-    }
-  }
+  auto const [rows, columns] = detail::read_rows(is, _delimiter, _allow_missing, 0, buffer);
+  _num_rows = rows;
+  _num_columns = columns;
 
   // Convert buffer to valarray for slice-based operations (transpose)
   _data.resize(buffer.size());
