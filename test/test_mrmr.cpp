@@ -382,6 +382,38 @@ TEST_CASE("attribute_information counts 256 distinct values", "[attribute_inform
 TEST_CASE("dataset accepts 255 distinct values and rejects 256", "[dataset]") {
   using ds_t = dataset<unsigned char>;
 
+  SECTION("a range of 255 with few distinct values loads") {
+    std::stringstream ss("a\n300\n555\n300\n");
+    ds_t ds(ss, ds_t::ROUND);
+    REQUIRE(ds(0, 0) == 0);
+    REQUIRE(ds(0, 1) == 1);
+    REQUIRE(ds(0, 2) == 0);
+  }
+
+  SECTION("raw values 0 and 255 are both data") {
+    std::stringstream ss("a\n0\n255\n255\n");
+    ds_t ds(ss, ds_t::ROUND);
+    REQUIRE(ds(0, 0) == 0);
+    REQUIRE(ds(0, 1) == 1);
+    REQUIRE(ds(0, 2) == 1);
+  }
+
+  SECTION("255 distinct values away from zero load") {
+    std::stringstream ss(sequential_column_dataset(300, 554));
+    ds_t ds(ss, ds_t::ROUND);
+    REQUIRE(ds.num_instances() == 255);
+  }
+
+  SECTION("256 distinct values away from zero are rejected") {
+    std::stringstream ss(sequential_column_dataset(300, 555));
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND), ContainsSubstring("256 distinct values"));
+  }
+
+  SECTION("a range above 255 is rejected") {
+    std::stringstream ss("a\n0\n256\n");
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND), ContainsSubstring("range (256)"));
+  }
+
   SECTION("complete column with 255 distinct values loads") {
     std::stringstream ss(sequential_column_dataset(0, 254));
     ds_t ds(ss, ds_t::ROUND);
@@ -389,9 +421,9 @@ TEST_CASE("dataset accepts 255 distinct values and rejects 256", "[dataset]") {
     REQUIRE_THAT(ds.attribute_entropy(0), Catch::Matchers::WithinRel(std::log2(255.0), 1e-12));
   }
 
-  SECTION("a range of 255 collides with the missing sentinel and is rejected") {
+  SECTION("256 distinct values collide with the missing sentinel and are rejected") {
     std::stringstream ss(sequential_column_dataset(0, 255));
-    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND), ContainsSubstring("range (255)"));
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND), ContainsSubstring("256 distinct values"));
   }
 
   SECTION("an observed raw value of 255 is data, not missing") {
@@ -404,7 +436,7 @@ TEST_CASE("dataset accepts 255 distinct values and rejects 256", "[dataset]") {
   SECTION("imputation never sees an observed value as missing") {
     std::stringstream ss(sequential_column_dataset(0, 255));
     REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND, '\t', missing_strategy::IMPUTE_MODE),
-                        ContainsSubstring("range (255)"));
+                        ContainsSubstring("256 distinct values"));
   }
 
   SECTION("in-memory construction rejects 256 distinct values") {
@@ -440,6 +472,83 @@ TEST_CASE("dataset rejects rows that disagree with the header", "[dataset]") {
   SECTION("final row ends in a delimiter at end of input") {
     std::stringstream ss("a\tb\n1\t2\n3\t");
     REQUIRE_THROWS_AS(ds_t(ss), std::runtime_error);
+  }
+
+  SECTION("a short row is not merged with the next one") {
+    std::stringstream ss("a\tb\tc\n1\t\n2\t3\n");
+    // Row 1 has two fields; it must fail on its own, not borrow from row 2.
+    REQUIRE_THROWS_WITH(ds_t(ss, ds_t::ROUND, '\t', missing_strategy::PAIRWISE),
+                        ContainsSubstring("2 column(s)"));
+  }
+}
+
+TEST_CASE("an empty field is a missing value", "[dataset][missing]") {
+  using ds_t = dataset<unsigned char>;
+
+  SECTION("between delimiters") {
+    std::stringstream ss("a\tb\tc\n1\t\t3\n4\t5\t6\n");
+    ds_t ds(ss, ds_t::ROUND, '\t', missing_strategy::PAIRWISE);
+    REQUIRE(ds.num_instances() == 2);
+    REQUIRE(is_missing(ds(1, 0)));
+    REQUIRE(!is_missing(ds(1, 1)));
+  }
+
+  SECTION("at the end of a row") {
+    std::stringstream ss("a\tb\n1\t\n3\t4\n");
+    ds_t ds(ss, ds_t::ROUND, '\t', missing_strategy::PAIRWISE);
+    REQUIRE(ds.num_instances() == 2);
+    REQUIRE(is_missing(ds(1, 0)));
+  }
+
+  SECTION("rejected under the error strategy") {
+    std::stringstream ss("a\tb\tc\n1\t\t3\n");
+    REQUIRE_THROWS_AS(ds_t(ss), std::runtime_error);
+  }
+}
+
+TEST_CASE("matrix field parsing", "[matrix]") {
+  matrix<double> m;
+
+  SECTION("an empty field is an error when missing values are not allowed") {
+    std::stringstream ss("1\t\t3\n");
+    REQUIRE_THROWS_WITH(ss >> m, ContainsSubstring("empty field"));
+  }
+
+  SECTION("a newline after a trailing delimiter ends the row") {
+    std::stringstream ss("1\t2\t3\n1\t\n2\t3\n");
+    REQUIRE_THROWS_AS(ss >> m, std::runtime_error);
+  }
+
+  SECTION("blank lines between rows are skipped") {
+    std::stringstream ss("1\t2\n\n3\t4\n\n");
+    ss >> m;
+    REQUIRE(m.num_rows() == 2);
+    REQUIRE(m(1, 1) == 4.0);
+  }
+
+  SECTION("signs and exponents parse") {
+    std::stringstream ss("+1\t-2.5e1\t.5\n");
+    ss >> m;
+    REQUIRE(m(0, 0) == 1.0);
+    REQUIRE(m(0, 1) == -25.0);
+    REQUIRE(m(0, 2) == 0.5);
+  }
+
+  SECTION("infinity and trailing garbage are rejected") {
+    std::stringstream inf_ss("1\tinf\n");
+    REQUIRE_THROWS_WITH(inf_ss >> m, ContainsSubstring("'inf'"));
+    std::stringstream junk_ss("1\t2x\n");
+    REQUIRE_THROWS_WITH(junk_ss >> m, ContainsSubstring("'2x'"));
+  }
+
+  SECTION("missing tokens become NaN when allowed") {
+    m.set_allow_missing(true);
+    std::stringstream ss("NA\t?\tnan\tNaN\t\n");
+    ss >> m;
+    REQUIRE(m.num_columns() == 5);
+    for (std::size_t c = 0; c < 5; ++c) {
+      REQUIRE(std::isnan(m(0, c)));
+    }
   }
 }
 
@@ -896,19 +1005,45 @@ TEST_CASE("mixed_dataset rejects malformed rows", "[mixed]") {
   }
 }
 
-TEST_CASE("mixed_dataset discrete columns reject a range of 255", "[mixed]") {
+TEST_CASE("mixed_dataset discrete columns hold up to 256 distinct values", "[mixed]") {
   std::vector<double> data;
   for (int i = 0; i < 256; ++i) {
     data.push_back(i);
     data.push_back(i % 3);
   }
-  REQUIRE_THROWS_WITH(
-      mixed_dataset({column_type::DISCRETE, column_type::DISCRETE}, data, 256, 2, {}, 6),
-      ContainsSubstring("range"));
+  mixed_dataset ds({column_type::DISCRETE, column_type::DISCRETE}, data, 256, 2, {}, 6);
+  REQUIRE_THAT(ds.attribute_entropy(0), Catch::Matchers::WithinRel(8.0, 1e-12));
+  REQUIRE_THAT(ds.mutual_information(0, 0), Catch::Matchers::WithinRel(8.0, 1e-12));
 
-  data.resize(255 * 2); // 0..254 fits
-  mixed_dataset ok({column_type::DISCRETE, column_type::DISCRETE}, data, 255, 2, {}, 6);
-  REQUIRE_THAT(ok.attribute_entropy(0), Catch::Matchers::WithinRel(std::log2(255.0), 1e-12));
+  data.push_back(256); // range 256
+  data.push_back(0);
+  REQUIRE_THROWS_WITH(
+      mixed_dataset({column_type::DISCRETE, column_type::DISCRETE}, data, 257, 2, {}, 6),
+      ContainsSubstring("range"));
+}
+
+TEST_CASE("mixed_dataset bootstrap sample has consistent value codes", "[mixed]") {
+  // Ten distinct values, one instance each: a resample almost surely misses
+  // some, so the sample's codes must be re-compacted to its own [0, k).
+  std::vector<double> data;
+  for (int i = 0; i < 10; ++i) {
+    data.push_back(i);
+    data.push_back(i % 2);
+    data.push_back(0.37 * i + (i % 3));
+  }
+  mixed_dataset ds({column_type::DISCRETE, column_type::DISCRETE, column_type::CONTINUOUS}, data,
+                   10, 3, {}, 2);
+  for (unsigned seed = 0; seed < 20; ++seed) {
+    std::mt19937 gen(seed);
+    auto sample = bootstrap_resample(ds, gen);
+    for (std::size_t a = 0; a < 3; ++a) {
+      for (std::size_t b = 0; b < 3; ++b) {
+        (void)sample.mutual_information(a, b);
+      }
+    }
+    REQUIRE_THAT(sample.mutual_information(0, 0),
+                 Catch::Matchers::WithinRel(sample.attribute_entropy(0), 1e-12));
+  }
 }
 
 #endif // MRMR_HAS_CONTINUOUS

@@ -99,8 +99,10 @@ build/mrmr -t '\t' -c 1 -d 'truncate' example.tsv
 
 Notes: After discretization, attribute values are automatically compacted to
 contiguous integers starting from 0. Each attribute's discretized range (maximum
-minus minimum) must be below 255, since the largest stored value is reserved for
-missing data. Every data row must have as many fields as the header.
+minus minimum) must be at most 255, and an attribute may have at most 255
+distinct values, since the largest stored value is reserved for missing data.
+Every data row must have as many fields as the header; fields are separated by
+single delimiters, so two adjacent delimiters enclose an empty field.
 
 ### Missing values
 

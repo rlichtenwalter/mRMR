@@ -5,6 +5,7 @@
 #define MRMR_MRMRE_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -137,8 +138,10 @@ continuous_dataset<FloatT> bootstrap_resample(continuous_dataset<FloatT> const &
  *
  * Copies columns at their native types (unsigned char for discrete, double
  * for continuous) via friend access to internal storage, avoiding the
- * double round-trip through the row-major constructor which would
- * unnecessarily re-discretize already-compacted discrete values.
+ * double round-trip through the row-major constructor. Discrete codes are
+ * re-compacted to the sample's own [0, k), as for a freshly constructed
+ * mixed_dataset, because the sample may lack some of the source's values;
+ * operator() on a sample therefore returns sample codes, not source codes.
  */
 inline mixed_dataset bootstrap_resample(mixed_dataset const &source, std::mt19937 &gen) {
   std::size_t n = source.num_instances();
@@ -172,6 +175,25 @@ inline mixed_dataset bootstrap_resample(mixed_dataset const &source, std::mt1993
     dst_col.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
       dst_col[i] = src_col[indices[i]];
+    }
+
+    // Re-compact to the sample's own dense codes [0, k). The resample may miss
+    // some of the source's values, and compute_statistics() sizes each column's
+    // value count from the sample, so source codes above k would index past
+    // the joint histogram in mutual_information().
+    std::array<bool, 256> present{};
+    for (auto v : dst_col) {
+      present[v] = true;
+    }
+    std::array<unsigned char, 256> rank_map{};
+    unsigned char rank = 0;
+    for (std::size_t v = 0; v < present.size(); ++v) {
+      if (present[v]) {
+        rank_map[v] = rank++;
+      }
+    }
+    for (auto &v : dst_col) {
+      v = rank_map[v];
     }
   }
 

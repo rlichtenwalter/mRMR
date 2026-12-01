@@ -32,11 +32,11 @@
  * and cached for all attributes.
  *
  * Missing values are handled according to the missing_strategy given to the
- * stream constructor. Because the largest value of T is reserved as the missing
- * sentinel, each attribute's discretized range (maximum minus minimum) must be
- * below std::numeric_limits<T>::max(), i.e. at most 255 distinct values for
- * unsigned char. mutual_information() is safe to call concurrently on the same
- * instance.
+ * stream constructor. Each attribute's discretized range (maximum minus
+ * minimum) must not exceed std::numeric_limits<T>::max(), and because the
+ * largest value of T is reserved as the missing sentinel, an attribute may have
+ * at most std::numeric_limits<T>::max() distinct values (255 for unsigned char).
+ * mutual_information() is safe to call concurrently on the same instance.
  *
  * @tparam T Unsigned integer storage type. Must have
  *           std::numeric_limits<T>::max() <= 255 (typically unsigned char).
@@ -81,9 +81,10 @@ public:
    * @param delimiter Field separator character (default tab).
    * @throws std::runtime_error If the header newline is missing, column counts
    *                            are inconsistent across rows or differ from the
-   *                            header, the final row is incomplete, or an
-   *                            attribute's discretized range is
-   *                            std::numeric_limits<T>::max() or more.
+   *                            header, a field is not a number or allowed
+   *                            missing token, or an attribute's discretized
+   *                            range exceeds std::numeric_limits<T>::max() or
+   *                            it has more than that many distinct values.
    */
   dataset(std::istream &, discretization_method dm = ROUND, char delimiter = '\t',
           missing_strategy ms = missing_strategy::ERROR);
@@ -108,8 +109,9 @@ public:
    * @throws std::logic_error If data.size() != num_instances * num_attributes, or
    *                          if names is non-empty and names.size() != num_attributes.
    * @throws std::runtime_error If a value is not finite, or an attribute's
-   *                            discretized range is std::numeric_limits<T>::max()
-   *                            or more.
+   *                            discretized range exceeds
+   *                            std::numeric_limits<T>::max() or it has more than
+   *                            that many distinct values.
    */
   template <typename U>
   dataset(std::vector<U> data, std::size_t num_instances, std::size_t num_attributes,
@@ -268,14 +270,11 @@ void dataset<T>::transpose_and_discretize(matrix<U> const &temp, discretization_
     }
     // Safe unsigned subtraction: maxima >= minima is guaranteed here
     ranges[attr] = static_cast<utype>(maxima[attr]) - static_cast<utype>(minima[attr]);
-    // The largest T is the missing sentinel, so compacted values must stay below
-    // it: a range of max() admits max() + 1 distinct values, the last of which
-    // would be indistinguishable from a missing value.
-    if (ranges[attr] >= static_cast<utype>(missing_sentinel<T>::value)) {
-      throw std::runtime_error(
-          "attribute '" + attribute_name(attr) + "' range (" + std::to_string(ranges[attr]) +
-          ") must be less than " + std::to_string(static_cast<int>(missing_sentinel<T>::value)) +
-          " under current discretization (the largest value is reserved for missing data)");
+    if (ranges[attr] > static_cast<utype>(std::numeric_limits<T>::max())) {
+      throw std::runtime_error("attribute '" + attribute_name(attr) + "' range (" +
+                               std::to_string(ranges[attr]) + ") exceeds " +
+                               std::to_string(static_cast<int>(std::numeric_limits<T>::max())) +
+                               " under current discretization");
     }
   }
 
@@ -284,7 +283,7 @@ void dataset<T>::transpose_and_discretize(matrix<U> const &temp, discretization_
   _data = matrix<T>(n_attr, n_inst);
 
   for (std::size_t attr = 0; attr < n_attr; ++attr) {
-    // ranges[attr] is below T::max() (255), so histogram is at most 255 entries
+    // ranges[attr] is at most T::max() (255), so histogram is at most 256 entries
     std::size_t range_size = static_cast<std::size_t>(ranges[attr]) + 1;
 
     // Build histogram of translated values for this attribute (skip missing)
@@ -295,6 +294,19 @@ void dataset<T>::transpose_and_discretize(matrix<U> const &temp, discretization_
         auto translated = static_cast<std::size_t>(val - minima[attr]);
         ++histogram[translated];
       }
+    }
+
+    // The largest T is the missing sentinel, so compacted values must stay below
+    // it: at most max() distinct observed values (255 for unsigned char). A
+    // range of max() is fine as long as some value in it is unobserved.
+    auto const distinct = static_cast<std::size_t>(
+        std::count_if(histogram.cbegin(), histogram.cend(), [](unsigned int c) { return c > 0; }));
+    if (distinct > static_cast<std::size_t>(missing_sentinel<T>::value)) {
+      throw std::runtime_error(
+          "attribute '" + attribute_name(attr) + "' has " + std::to_string(distinct) +
+          " distinct values under current discretization; at most " +
+          std::to_string(static_cast<int>(missing_sentinel<T>::value)) +
+          " are supported (the largest stored value is reserved for missing data)");
     }
 
     // Build rank map: maps each populated translated value to a dense index

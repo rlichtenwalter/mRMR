@@ -72,7 +72,7 @@ public:
    * @throws std::runtime_error If the header newline is missing, a field is not
    *                            a number, a row's field count differs from the
    *                            header's, or a discrete column's truncated range
-   *                            is 255 or more.
+   *                            exceeds 255.
    */
   mixed_dataset(std::istream &is, char delimiter = '\t', std::size_t ksg_k = 6);
 
@@ -86,7 +86,7 @@ public:
    * @param names      Attribute names.
    * @param ksg_k      KSG neighbor count.
    * @throws std::runtime_error If a discrete value is not finite or a discrete
-   *                            column's truncated range is 255 or more.
+   *                            column's truncated range exceeds 255.
    */
   mixed_dataset(std::vector<column_type> col_types, std::vector<double> const &data,
                 std::size_t num_inst, std::size_t num_attr, std::vector<std::string> names = {},
@@ -217,12 +217,12 @@ inline void mixed_dataset::build_storage(std::vector<double> const &row_major) {
         }
       }
 
-      // Same limit as dataset<unsigned char>, whose largest value is the
-      // missing sentinel: at most 255 distinct values per discrete column.
+      // mixed_dataset has no missing sentinel, so all 256 unsigned char codes
+      // are usable: the truncated range may be at most 255.
       unsigned long range = static_cast<unsigned long>(maxv) - static_cast<unsigned long>(minv);
-      if (range >= 255) {
+      if (range > 255) {
         throw std::runtime_error("discrete column '" + _names[attr] + "' range (" +
-                                 std::to_string(range) + ") must be less than 255");
+                                 std::to_string(range) + ") exceeds 255");
       }
 
       // Translate and compact

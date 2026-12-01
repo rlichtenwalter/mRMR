@@ -6,11 +6,16 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
+#include <cmath>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
 #include <valarray>
 #include <vector>
 
@@ -107,15 +112,16 @@ public:
    * @brief Read matrix dimensions and data from an input stream.
    *
    * Determines the number of rows and columns from the stream content. Each
-   * row must contain the same number of delimiter-separated values; rows are
-   * terminated by newline characters.
+   * line is one row and must contain the same number of fields. Every delimiter
+   * separates two fields, so adjacent delimiters, or a delimiter at the start
+   * or end of a line, enclose an empty field; runs of delimiters are not
+   * collapsed. Lines with no characters are skipped.
    *
    * @param is Input stream to read from.
-   * @throws std::runtime_error If any row has an inconsistent column count
-   *                            (including a final row cut short at end of
-   *                            input), a field is not a number (and not an
-   *                            allowed missing token), or an unexpected
-   *                            character is encountered.
+   * @throws std::runtime_error If any row has a different field count than the
+   *                            first, or a field is not a complete finite number
+   *                            (and not an allowed missing token, see
+   *                            set_allow_missing()).
    */
   void read_from(std::istream &is);
 
@@ -223,86 +229,74 @@ template <typename T> void matrix<T>::write_to(std::ostream &os) const {
 }
 
 template <typename T> void matrix<T>::read_from(std::istream &is) {
-  // Parse delimited matrix from stream. Dimensions are determined from the data.
-  // Uses vector for efficient dynamic growth, converts to valarray at end.
+  // Parse delimited matrix from stream, one line per row. Dimensions are
+  // determined from the data. Within a line every delimiter separates two
+  // fields, so adjacent delimiters (or a delimiter at either end of the line)
+  // enclose an empty field, and a newline always ends the row. Lines with no
+  // characters at all are skipped. Uses vector for efficient dynamic growth,
+  // converts to valarray at end.
   std::vector<T> buffer;
   buffer.reserve(256);
   _num_rows = 0;
   _num_columns = 0;
-  std::size_t column_num = 0;
 
-  // Read values until EOF. When _allow_missing is true, recognized missing
-  // value tokens (NA, NaN, ?, empty field) are replaced with NaN instead of
-  // causing a parse error. Any other token that is not a number throws.
-  T d;
-  auto try_read_value = [&](T &val) -> bool {
-    if (is >> val) {
-      return true;
+  // Missing-value tokens (NA, NaN, nan, ?, empty field) become quiet NaN when
+  // _allow_missing is set for floating-point T; any other token that is not a
+  // complete, finite number throws.
+  auto parse_field = [this](std::string_view field, std::size_t column) -> T {
+    bool const missing_token =
+        field.empty() || field == "NA" || field == "NaN" || field == "nan" || field == "?";
+    if (missing_token && _allow_missing && std::is_floating_point<T>::value) {
+      return std::numeric_limits<T>::quiet_NaN();
     }
-    if (is.eof()) {
-      return false;
+    if (field.empty()) {
+      throw std::runtime_error("empty field at row " + std::to_string(_num_rows) + ", column " +
+                               std::to_string(column + 1));
     }
-    // Extraction failed on a token that is not a number.
-    is.clear(); // reset failbit
-    std::string token;
-    // Read until delimiter or newline
-    char ch;
-    while (is.get(ch)) {
-      if (ch == _delimiter || ch == '\n') {
-        is.putback(ch);
-        break;
-      }
-      token += ch;
+    // std::from_chars does not accept a leading '+'; operator>> did.
+    std::string_view digits = field;
+    if (digits.size() > 1 && digits.front() == '+' && digits[1] != '+' && digits[1] != '-') {
+      digits.remove_prefix(1);
     }
-    if (_allow_missing && std::is_floating_point<T>::value &&
-        (token == "NA" || token == "NaN" || token == "nan" || token == "?" || token.empty())) {
-      val = std::numeric_limits<T>::quiet_NaN();
-      return true;
+    T value{};
+    auto const [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    bool valid = ec == std::errc() && end == digits.data() + digits.size();
+    if constexpr (std::is_floating_point<T>::value) {
+      valid = valid && std::isfinite(value);
     }
-    std::size_t const row = column_num == 0 ? _num_rows + 1 : _num_rows;
-    throw std::runtime_error("invalid value '" + token + "' at row " + std::to_string(row));
+    if (!valid) {
+      throw std::runtime_error("invalid value '" + std::string(field) + "' at row " +
+                               std::to_string(_num_rows) + ", column " +
+                               std::to_string(column + 1));
+    }
+    return value;
   };
 
-  while (try_read_value(d)) {
-    if (column_num == 0) {
-      ++_num_rows;
+  std::string line;
+  while (std::getline(is, line)) {
+    if (line.empty()) {
+      continue;
+    }
+    ++_num_rows;
+    std::size_t column = 0;
+    std::size_t start = 0;
+    while (true) {
+      auto const end = line.find(_delimiter, start);
+      auto const stop = end == std::string::npos ? line.size() : end;
+      buffer.push_back(parse_field(std::string_view(line).substr(start, stop - start), column));
+      ++column;
+      if (end == std::string::npos) {
+        break;
+      }
+      start = end + 1;
     }
     if (_num_rows == 1) {
-      _num_columns = column_num + 1;
+      _num_columns = column;
+    } else if (column != _num_columns) {
+      throw std::runtime_error("inconsistent number of columns at matrix row " +
+                               std::to_string(_num_rows) + " (" + std::to_string(column) +
+                               " instead of " + std::to_string(_num_columns) + ")");
     }
-    buffer.push_back(d);
-
-    // Read the separator character following the value
-    auto c = static_cast<char>(is.get());
-    if (c == _delimiter) {
-      ++column_num;
-    } else if (c == '\n') {
-      if (column_num + 1 != _num_columns) {
-        throw std::runtime_error("inconsistent number of columns at matrix row " +
-                                 std::to_string(_num_rows));
-      }
-      column_num = 0;
-    } else if (is.eof()) {
-      // Value was the last in the stream with no trailing separator
-      if (_num_columns > 0 && column_num + 1 != _num_columns) {
-        throw std::runtime_error("inconsistent number of columns at matrix row " +
-                                 std::to_string(_num_rows));
-      }
-      break;
-    } else {
-      throw std::runtime_error("unexpected character after value at row " +
-                               std::to_string(_num_rows));
-    }
-
-    // Peek to detect EOF before the next extraction attempt
-    is.peek();
-  }
-
-  // A final row cut short at end of input (e.g. ending in a delimiter) leaves
-  // fewer values than rows * columns; reject it rather than index past the end.
-  if (buffer.size() != _num_rows * _num_columns) {
-    throw std::runtime_error("inconsistent number of columns at matrix row " +
-                             std::to_string(_num_rows));
   }
 
   // Convert buffer to valarray for slice-based operations (transpose)

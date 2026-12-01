@@ -152,6 +152,10 @@ if(MRMR_CONTINUOUS)
     add_test(NAME cli_class_out_of_range_cont COMMAND ${MRMR_CLI} --method=continuous -c 9 -v quiet "${TEST_DATA_DIR}/mixed_example.tsv")
     set_tests_properties(cli_class_out_of_range_cont PROPERTIES PASS_REGULAR_EXPRESSION "-c --class  9 is out of range")
 
+    # Bare names are discrete columns; bootstrap resamples must re-compact them
+    add_test(NAME cli_bootstrap_bare_names_cont COMMAND ${MRMR_CLI} --method=continuous -e bootstrap -n 5 -k 2 -s 1 -v quiet "${TEST_DATA_DIR}/example.tsv")
+    set_tests_properties(cli_bootstrap_bare_names_cont PROPERTIES PASS_REGULAR_EXPRESSION "Consensus Ranking")
+
     add_test(NAME cli_bare_names_cont COMMAND ${MRMR_CLI} --method=continuous -v quiet "${TEST_DATA_DIR}/example.tsv")
     set_tests_properties(cli_bare_names_cont PROPERTIES PASS_REGULAR_EXPRESSION "Rank\tIndex\tName")
 endif()
