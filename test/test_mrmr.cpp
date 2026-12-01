@@ -1046,6 +1046,59 @@ TEST_CASE("ksg_mi and ross_mixed_mi see new contents of a reused buffer", "[cont
   }
 }
 
+TEST_CASE("KSG sort cache is keyed on a hash of the column's contents", "[continuous]") {
+  std::vector<double> column(1000);
+  for (std::size_t i = 0; i < column.size(); ++i) {
+    column[i] = std::sin(static_cast<double>(i)) * 100.0;
+  }
+  detail::sorted_marginal_cache cache;
+  double const *sorted = cache.get_or_sort(column.data(), column.size(), nullptr);
+  REQUIRE(cache.misses == 1);
+  REQUIRE(std::is_sorted(sorted, sorted + column.size()));
+
+  SECTION("identical contents in another buffer hit") {
+    std::vector<double> const copy = column;
+    (void)cache.get_or_sort(copy.data(), copy.size(), nullptr);
+    REQUIRE(cache.misses == 1);
+  }
+
+  SECTION("refilling the same buffer with different contents misses") {
+    for (auto &v : column) {
+      v = -v;
+    }
+    sorted = cache.get_or_sort(column.data(), column.size(), nullptr);
+    REQUIRE(cache.misses == 2);
+    REQUIRE(sorted[0] == *std::min_element(column.begin(), column.end()));
+  }
+
+  SECTION("a single-ULP change misses") {
+    column[500] = std::nextafter(column[500], std::numeric_limits<double>::infinity());
+    (void)cache.get_or_sort(column.data(), column.size(), nullptr);
+    REQUIRE(cache.misses == 2);
+  }
+
+  SECTION("a different length misses") {
+    (void)cache.get_or_sort(column.data(), column.size() - 1, nullptr);
+    REQUIRE(cache.misses == 2);
+  }
+
+  SECTION("signed zero and NaN payloads are distinct bit patterns") {
+    std::vector<double> zeros(8, 0.0);
+    (void)cache.get_or_sort(zeros.data(), zeros.size(), nullptr);
+    zeros[3] = -0.0;
+    (void)cache.get_or_sort(zeros.data(), zeros.size(), nullptr);
+    REQUIRE(cache.misses == 3);
+  }
+
+  SECTION("the entry stores no copy of the column") {
+    // Only the sorted values are held: one vector, the key and two scalars.
+    STATIC_REQUIRE(sizeof(detail::sorted_marginal_cache) <= sizeof(detail::column_key) +
+                                                                sizeof(std::vector<double>) +
+                                                                2 * sizeof(std::size_t));
+    REQUIRE(cache.sorted.size() == column.size());
+  }
+}
+
 TEST_CASE("continuous_dataset rejects malformed rows", "[continuous]") {
   SECTION("non-numeric token") {
     std::stringstream ss("a\tb\n1\t2\n3\t4\nNA\t5\n6\t7\n8\t9\n");

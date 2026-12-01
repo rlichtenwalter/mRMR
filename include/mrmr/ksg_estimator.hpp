@@ -7,8 +7,10 @@
 #ifdef MRMR_HAS_CONTINUOUS
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <kdtree/kdtree.hpp>
 #include <kdtree/point.hpp>
 #include <limits>
@@ -85,12 +87,13 @@ inline double digamma(double x) {
 //    are inherently pair-specific (the 2D joint space changes for every attribute
 //    pair — no caching possible). Sort caching targets the remaining ~16%.
 //
-//    A hit requires the incoming column to equal the cached copy element for
-//    element (an O(N) comparison against the O(N log N) sort it saves). The
-//    cache is never keyed on the column's address: a caller may refill the
-//    same buffer between calls, and a freed dataset's storage may be reused
-//    by the next one (e.g. successive bootstrap resamples), so an address
-//    says nothing about the values behind it.
+//    A hit requires the incoming column to have the same length and the same
+//    128-bit hash of its values' exact bit patterns (one O(N) pass, against
+//    the O(N log N) sort it saves); no copy of the column is kept. The cache
+//    is never keyed on the column's address: a caller may refill the same
+//    buffer between calls, and a freed dataset's storage may be reused by the
+//    next one (e.g. successive bootstrap resamples), so an address says
+//    nothing about the values behind it.
 //
 //    Callers may also provide pre-sorted arrays via the x_sorted/y_sorted
 //    parameters, bypassing both the cache lookup and internal sort.
@@ -98,30 +101,83 @@ inline double digamma(double x) {
 
 namespace detail {
 
+/** @brief splitmix64 finalizer (Steele, Lea, Flood 2014). */
+constexpr std::uint64_t splitmix64(std::uint64_t z) {
+  z += 0x9e3779b97f4a7c15ULL;
+  z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31U);
+}
+
+/** @brief MurmurHash3 fmix64 finalizer (Appleby). */
+constexpr std::uint64_t fmix64(std::uint64_t k) {
+  k ^= k >> 33U;
+  k *= 0xff51afd7ed558ccdULL;
+  k ^= k >> 33U;
+  k *= 0xc4ceb9fe1a85ec53ULL;
+  return k ^ (k >> 33U);
+}
+
 /**
- * @brief Single-entry thread_local sort cache for one marginal column.
+ * @brief Identity of a column's contents: its length and a 128-bit hash.
  *
- * Keyed on the column's contents: a hit requires the incoming column to equal
- * the previously sorted one element for element, so refilling a buffer or
- * reusing freed storage can never return a stale sort. The cache entry is
- * intentionally leaked (allocated via new, never freed) to avoid static
- * destruction order issues with thread_local in header-only templates.
+ * The hash covers the exact bit pattern of every value in order (so -0.0 and
+ * 0.0 differ, and NaN payloads count), built from two independently seeded
+ * 64-bit chains with different finalizers. For non-adversarial data the
+ * chance that two different columns of the same length collide is about
+ * 2^-128 per comparison, negligible next to hardware error rates.
+ */
+struct column_key {
+  std::size_t n = 0;
+  std::uint64_t h1 = 0;
+  std::uint64_t h2 = 0;
+
+  friend bool operator==(column_key const &, column_key const &) = default;
+};
+
+/** @brief Compute a column_key in one linear pass. */
+inline column_key hash_column(double const *col, std::size_t n) {
+  std::uint64_t h1 = 0x243f6a8885a308d3ULL; // fractional digits of pi as seeds
+  std::uint64_t h2 = 0x13198a2e03707344ULL;
+  for (std::size_t i = 0; i < n; ++i) {
+    auto const bits = std::bit_cast<std::uint64_t>(col[i]);
+    h1 = splitmix64(h1 ^ bits);
+    h2 = fmix64(std::rotl(h2, 31) ^ (bits + 0xa4093822299f31d0ULL));
+  }
+  return {n, h1, h2};
+}
+
+/**
+ * @brief Single-entry sort cache for one marginal column.
+ *
+ * Keyed on the column's contents through column_key (length plus a 128-bit
+ * hash of the values' bit patterns), so refilling a buffer or reusing freed
+ * storage cannot return a stale sort, and no copy of the column is kept: the
+ * entry holds only the sorted values. The thread_local instances in ksg_mi
+ * and ross_mixed_mi are intentionally leaked (allocated via new, never freed)
+ * to avoid static destruction order issues with thread_local in header-only
+ * code.
  */
 struct sorted_marginal_cache {
-  std::vector<double> *original = new std::vector<double>();
-  std::vector<double> *sorted = new std::vector<double>();
+  column_key key;
+  bool valid = false;
+  std::vector<double> sorted;
+  std::size_t misses = 0; ///< Number of sorts performed (observable for tests).
 
   double const *get_or_sort(double const *col, std::size_t col_n, double const *provided) {
     if (provided) {
       return provided;
     }
-    if (original->size() == col_n && std::equal(col, col + col_n, original->cbegin())) {
-      return sorted->data();
+    column_key const incoming = hash_column(col, col_n);
+    if (valid && incoming == key) {
+      return sorted.data();
     }
-    original->assign(col, col + col_n);
-    *sorted = *original;
-    std::sort(sorted->begin(), sorted->end());
-    return sorted->data();
+    sorted.assign(col, col + col_n);
+    std::sort(sorted.begin(), sorted.end());
+    key = incoming;
+    valid = true;
+    ++misses;
+    return sorted.data();
   }
 };
 
@@ -160,7 +216,10 @@ inline double ksg_mi(double const *x, double const *y, std::size_t n, std::size_
   auto &points = *points_ptr;
 
   // --- Single-entry sort caches for each marginal dimension ---
-  static thread_local detail::sorted_marginal_cache x_cache, y_cache;
+  static thread_local auto *x_cache_ptr = new detail::sorted_marginal_cache();
+  static thread_local auto *y_cache_ptr = new detail::sorted_marginal_cache();
+  auto &x_cache = *x_cache_ptr;
+  auto &y_cache = *y_cache_ptr;
 
   // Build 2D points for joint space kd-tree
   points.resize(n);
@@ -268,7 +327,8 @@ inline double ross_mixed_mi(unsigned char const *discrete, double const *continu
   }
 
   // Get sorted continuous marginal (from cache, caller-provided, or fresh sort)
-  static thread_local detail::sorted_marginal_cache cont_cache;
+  static thread_local auto *cont_cache_ptr = new detail::sorted_marginal_cache();
+  auto &cont_cache = *cont_cache_ptr;
   double const *ys = cont_cache.get_or_sort(continuous, n, continuous_sorted);
 
   // Reusable scratch buffer for per-instance distance computation
