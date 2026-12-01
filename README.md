@@ -101,8 +101,12 @@ Notes: After discretization, attribute values are automatically compacted to
 contiguous integers starting from 0. Each attribute's discretized range (maximum
 minus minimum) must be at most 255, and an attribute may have at most 255
 distinct values, since the largest stored value is reserved for missing data.
-Every data row must have as many fields as the header; fields are separated by
-single delimiters, so two adjacent delimiters enclose an empty field.
+Every data row must have as many fields as the header. Every delimiter separates
+two fields, so repeated delimiters (or one at the start or end of a line)
+enclose empty fields, which are read as missing values (see below). This applies
+to every delimiter, including space. Releases up to 2.2.2 collapsed a run of
+delimiters into one, so space-aligned input that relied on that now has empty
+fields.
 
 ### Missing values
 

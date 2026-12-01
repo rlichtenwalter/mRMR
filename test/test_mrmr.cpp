@@ -1024,7 +1024,7 @@ TEST_CASE("mixed_dataset discrete columns hold up to 256 distinct values", "[mix
 
 TEST_CASE("mixed_dataset bootstrap sample has consistent value codes", "[mixed]") {
   // Ten distinct values, one instance each: a resample almost surely misses
-  // some, so the sample's codes must be re-compacted to its own [0, k).
+  // some, so MI must not size its histogram from the sample's value count.
   std::vector<double> data;
   for (int i = 0; i < 10; ++i) {
     data.push_back(i);
@@ -1043,6 +1043,29 @@ TEST_CASE("mixed_dataset bootstrap sample has consistent value codes", "[mixed]"
     }
     REQUIRE_THAT(sample.mutual_information(0, 0),
                  Catch::Matchers::WithinRel(sample.attribute_entropy(0), 1e-12));
+  }
+}
+
+TEST_CASE("mixed_dataset bootstrap sample keeps the source's value codes", "[mixed]") {
+  // Column 2 is continuous with a distinct value per row, so it identifies the
+  // source row each sample row was drawn from.
+  std::vector<double> data;
+  for (int i = 0; i < 12; ++i) {
+    data.push_back(10 + 3 * i);    // discrete: 12 values, codes 0..11
+    data.push_back(i % 4);         // discrete: codes 0..3
+    data.push_back(0.5 + 1.0 * i); // continuous row id
+  }
+  mixed_dataset ds({column_type::DISCRETE, column_type::DISCRETE, column_type::CONTINUOUS}, data,
+                   12, 3, {}, 2);
+  for (unsigned seed = 0; seed < 10; ++seed) {
+    std::mt19937 gen(seed);
+    auto sample = bootstrap_resample(ds, gen);
+    for (std::size_t i = 0; i < sample.num_instances(); ++i) {
+      auto const row = static_cast<std::size_t>(sample(2, i) - 0.5);
+      REQUIRE(sample(2, i) == ds(2, row));
+      REQUIRE(sample(0, i) == ds(0, row));
+      REQUIRE(sample(1, i) == ds(1, row));
+    }
   }
 }
 

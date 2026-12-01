@@ -148,6 +148,9 @@ private:
   std::vector<std::size_t> _discrete_col_index;
   std::vector<std::vector<discrete_value_type>> _discrete_cols;
   std::vector<attribute_information<discrete_value_type>> _discrete_info;
+  // Number of codes each discrete column was compacted to at construction, so
+  // codes are in [0, count). A bootstrap sample inherits its source's counts.
+  std::vector<std::size_t> _discrete_code_count;
 
   // Continuous storage: column-major double, one column per continuous attribute
   std::vector<std::size_t> _continuous_col_index;
@@ -242,6 +245,8 @@ inline void mixed_dataset::build_storage(std::vector<double> const &row_major) {
         auto translated = static_cast<std::size_t>(disc[inst] - minv);
         _discrete_cols[idx][inst] = rank_map[translated];
       }
+      _discrete_code_count.push_back(static_cast<std::size_t>(std::count_if(
+          histogram.cbegin(), histogram.cend(), [](unsigned int c) { return c > 0; })));
 
     } else {
       std::size_t idx = _continuous_cols.size();
@@ -347,30 +352,40 @@ inline double mixed_dataset::mutual_information(std::size_t attr1, std::size_t a
     auto const &info1 = _discrete_info[_discrete_col_index[attr1]];
     auto const &info2 = _discrete_info[_discrete_col_index[attr2]];
 
-    std::size_t k1 = info1.num_values();
-    std::size_t k2 = info2.num_values();
-    if (k1 == 1 || k2 == 1) {
+    if (info1.num_values() <= 1 || info2.num_values() <= 1) {
       return 0.0;
     }
 
+    // Size the joint histogram by each column's code range, not by the number
+    // of values present: a bootstrap sample keeps the source's codes and may
+    // lack some of them (see bootstrap_resample in mrmre.hpp). The marginals
+    // are the joint's row and column sums, so absent codes are simply empty;
+    // for a dataset that holds every code they equal the precomputed ones.
+    std::size_t const k1 = _discrete_code_count[_discrete_col_index[attr1]];
+    std::size_t const k2 = _discrete_code_count[_discrete_col_index[attr2]];
     std::vector<std::size_t> scratch(k1 * k2, 0);
     for (std::size_t i = 0; i < _num_instances; ++i) {
       ++scratch[col1[i] * k2 + col2[i]];
     }
+    std::vector<std::size_t> row_counts(k1, 0);
+    std::vector<std::size_t> column_counts(k2, 0);
+    for (std::size_t i = 0; i < k1; ++i) {
+      for (std::size_t j = 0; j < k2; ++j) {
+        row_counts[i] += scratch[i * k2 + j];
+        column_counts[j] += scratch[i * k2 + j];
+      }
+    }
 
-    double inv_n = 1.0 / static_cast<double>(_num_instances);
+    auto const n = static_cast<double>(_num_instances);
+    double inv_n = 1.0 / n;
     double mi = 0.0;
     for (std::size_t i = 0; i < k1; ++i) {
       for (std::size_t j = 0; j < k2; ++j) {
         std::size_t count = scratch[i * k2 + j];
         if (count != 0) {
           double jp = static_cast<double>(count) * inv_n;
-          // i and j are bounded by k1/k2, themselves num_values() of an
-          // attribute_information<discrete_value_type> whose domain is
-          // asserted to fit in [0, 255], so the narrowing cast is
-          // value-preserving. Mirrors the same cast in mi_policy.hpp.
-          double mi_val = info1.marginal_probability(static_cast<discrete_value_type>(i));
-          double mj_val = info2.marginal_probability(static_cast<discrete_value_type>(j));
+          double mi_val = static_cast<double>(row_counts[i]) / n;
+          double mj_val = static_cast<double>(column_counts[j]) / n;
           mi += jp * std::log2(jp / (mi_val * mj_val));
         }
       }

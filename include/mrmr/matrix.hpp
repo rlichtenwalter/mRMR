@@ -112,10 +112,11 @@ public:
    * @brief Read matrix dimensions and data from an input stream.
    *
    * Determines the number of rows and columns from the stream content. Each
-   * line is one row and must contain the same number of fields. Every delimiter
-   * separates two fields, so adjacent delimiters, or a delimiter at the start
-   * or end of a line, enclose an empty field; runs of delimiters are not
-   * collapsed. Lines with no characters are skipped.
+   * line is one row and must contain the same number of fields. Every delimiter,
+   * whichever character it is (space included), separates two fields, so
+   * repeated delimiters, or a delimiter at the start or end of a line, enclose
+   * empty fields. This differs from releases up to 2.2.2, which collapsed a run
+   * of delimiters into one separator. Lines with no characters are skipped.
    *
    * @param is Input stream to read from.
    * @throws std::runtime_error If any row has a different field count than the
