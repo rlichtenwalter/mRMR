@@ -8,6 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 No changes yet.
 
+## [3.0.0] - 2026-12-03
+
+### Changed
+
+- A line made only of delimiters is now a row of empty (missing) fields instead of being skipped; only a line with no characters is skipped.
+- A short row of continuous or mixed input is no longer merged with the next row (discrete input already errored).
+- Bump pre-commit hooks: prettier 3.9.10 → 3.10.1, markdownlint-cli2 0.24.0 → 0.24.2
+- Repeated delimiters (any delimiter, including space) now enclose empty fields instead of collapsing into one separator.
+- `attribute_information<T>::num_values()` returns `std::size_t` instead of `T`, so an attribute with 256 values (255 plus missing) is counted correctly.
+- `matrix<T>` stream input for integer T parses numbers (`unsigned char` previously read a character) and rejects negative input for unsigned T.
+
+### Fixed
+
+- Accept numbers that underflow to zero or a subnormal in delimited input, as v2.2.2 did; values that overflow are still rejected.
+- Allow 256-value discrete columns in mixed (continuous-method) data.
+- Correct bootstrap-ensemble MI (view marginals, pairwise mode), in-memory discretization, and stale KSG sort-cache results for reused buffers; the cache is now keyed on a 128-bit content hash.
+- Fix a heap overflow in mRMRe bootstrap on mixed data with discrete columns.
+- Load CRLF files, split the header like data rows, and reject empty attribute names and header-only input with clear errors.
+- Reject inputs that previously crashed or were misread: 256-value attributes, header/row width mismatches, truncated or non-numeric rows, and an out-of-range `-c`.
+
 ## [2.2.2] - 2026-11-20
 
 ### Changed
@@ -233,7 +253,8 @@ No changes yet.
 
 - Initial release
 
-[Unreleased]: https://github.com/rlichtenwalter/mRMR/compare/v2.2.2...main
+[Unreleased]: https://github.com/rlichtenwalter/mRMR/compare/v3.0.0...main
+[3.0.0]: https://github.com/rlichtenwalter/mRMR/compare/v2.2.2...v3.0.0
 [2.2.2]: https://github.com/rlichtenwalter/mRMR/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/rlichtenwalter/mRMR/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/rlichtenwalter/mRMR/compare/v2.1.0...v2.2.0
