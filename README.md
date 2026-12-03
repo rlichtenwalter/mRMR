@@ -289,6 +289,27 @@ Full mRMR on continuous_dataset:
 | N=500, M=10  | 16 ms  |
 | N=1K, M=20   | 170 ms |
 
+### KSG sort cache and its key
+
+Each KSG and Ross call sorts both marginal columns. The outer-loop column is
+reused across many calls, so the last sorted column is cached (one entry per
+thread, O(N) memory). A cache hit requires the incoming column to have the same
+length and the same 128-bit hash of its values' exact bit patterns; the hash is
+one O(N) pass, against the O(N log N) sort it saves, and no copy of the column
+is stored.
+
+The cache is deliberately not keyed on the column's address: a caller may refill
+a buffer between calls, and freed storage is reused by later datasets
+(successive bootstrap resamples, for example), so an address says nothing about
+the values behind it.
+
+Two different columns of equal length would have to collide on all 128 bits to
+be mistaken for each other, a probability of about 2^-128 (3 x 10^-39) per
+comparison. That is far below the rate of undetected hardware memory errors, so
+results are treated as exact. Callers who want no cache at all can pass
+pre-sorted arrays through the `x_sorted`/`y_sorted` parameters, which bypasses
+both the lookup and the internal sort.
+
 ### Benchmark reproduction
 
 Benchmarks are in `test/bench_view_access.cpp`, `test/bench_view_tiled.cpp`,
