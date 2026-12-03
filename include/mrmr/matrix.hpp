@@ -8,6 +8,7 @@
 #include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -118,6 +119,20 @@ std::pair<std::size_t, std::size_t> read_rows(std::istream &is, char delimiter, 
     auto const [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
     bool valid = ec == std::errc() && end == digits.data() + digits.size();
     if constexpr (std::is_floating_point<T>::value) {
+      if (ec == std::errc::result_out_of_range) {
+        // from_chars reports underflow like overflow and leaves value unset.
+        // Re-parse: underflow rounds to zero or a subnormal, overflow is +-HUGE_VAL.
+        std::string const text(digits);
+        char *text_end = nullptr;
+        if constexpr (std::is_same<T, float>::value) {
+          value = std::strtof(text.c_str(), &text_end);
+        } else if constexpr (std::is_same<T, double>::value) {
+          value = std::strtod(text.c_str(), &text_end);
+        } else {
+          value = std::strtold(text.c_str(), &text_end);
+        }
+        valid = text_end == text.c_str() + text.size();
+      }
       valid = valid && std::isfinite(value);
     }
     if (!valid) {

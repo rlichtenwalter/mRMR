@@ -89,6 +89,10 @@ set_tests_properties(cli_write_data PROPERTIES PASS_REGULAR_EXPRESSION "class\tb
 add_test(NAME cli_missing_error COMMAND ${MRMR_CLI} --missing=error -d truncate "${TEST_DATA_DIR}/example.tsv")
 set_tests_properties(cli_missing_error PROPERTIES PASS_REGULAR_EXPRESSION "Rank\tIndex\tName")
 
+# A value that underflows double is read as a tiny number, not rejected
+add_test(NAME cli_underflow_value COMMAND sh -c "printf 'class\\tf\\n0\\t1e-400\\n1\\t1\\n0\\t2\\n1\\t3\\n' | ${MRMR_CLI} -d truncate")
+set_tests_properties(cli_underflow_value PROPERTIES PASS_REGULAR_EXPRESSION "Rank\tIndex\tName")
+
 add_test(NAME cli_missing_bad COMMAND ${MRMR_CLI} --missing=invalid "${TEST_DATA_DIR}/example.tsv")
 set_tests_properties(cli_missing_bad PROPERTIES WILL_FAIL true)
 

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -584,6 +585,35 @@ TEST_CASE("matrix field parsing", "[matrix]") {
     REQUIRE(m(0, 0) == 1.0);
     REQUIRE(m(0, 1) == -25.0);
     REQUIRE(m(0, 2) == 0.5);
+  }
+
+  SECTION("underflow is accepted as a tiny value and overflow is rejected") {
+    std::stringstream dss("1e-400\t-1e-400\t5e-324\t1e-310\t+1e-400\n");
+    dss >> m;
+    REQUIRE(m(0, 0) == 0.0);
+    REQUIRE(std::signbit(m(0, 1)));
+    REQUIRE(m(0, 1) == 0.0);
+    REQUIRE(m(0, 2) > 0.0);
+    REQUIRE(m(0, 3) > 0.0);
+    REQUIRE(m(0, 3) < std::numeric_limits<double>::min());
+    REQUIRE(m(0, 4) == 0.0);
+
+    matrix<float> f;
+    std::stringstream fss("1e-50\t-1e-50\t1e-40\n");
+    fss >> f;
+    REQUIRE(f(0, 0) == 0.0F);
+    REQUIRE(std::signbit(f(0, 1)));
+    REQUIRE(f(0, 2) > 0.0F);
+    REQUIRE(f(0, 2) < std::numeric_limits<float>::min());
+
+    std::stringstream big("1\t1e400\n");
+    REQUIRE_THROWS_WITH(big >> m, ContainsSubstring("'1e400'"));
+    std::stringstream neg("-1e400\n");
+    REQUIRE_THROWS_WITH(neg >> m, ContainsSubstring("'-1e400'"));
+    std::stringstream fbig("1e39\n");
+    REQUIRE_THROWS_WITH(fbig >> f, ContainsSubstring("'1e39'"));
+    std::stringstream junk("1e-400x\n");
+    REQUIRE_THROWS_WITH(junk >> m, ContainsSubstring("'1e-400x'"));
   }
 
   SECTION("infinity and trailing garbage are rejected") {
