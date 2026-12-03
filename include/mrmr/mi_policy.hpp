@@ -112,6 +112,54 @@ template <typename T> struct pairwise_complete_policy {
   }
 };
 
+/**
+ * @brief Unweighted counting with marginals derived from the joint histogram.
+ *
+ * For a resampled data source (e.g. a bootstrap dataset_view) whose instances
+ * do not follow the marginal distributions precomputed for the full dataset.
+ * Mixing the sample's joint with the source's marginals does not yield mutual
+ * information (it can exceed either entropy), so both come from the sample.
+ */
+struct joint_marginals_policy : unweighted_policy {
+  static constexpr bool derives_marginals_from_joint = true;
+};
+
+/**
+ * @brief Pairwise-complete filter over any data source and base policy.
+ *
+ * Skips instances where either attribute is missing, as read through the data
+ * source's operator()(attribute, instance), and otherwise counts as @p Base
+ * does (unweighted or weighted). Used by dataset_view, whose instances reach
+ * the parent's columns through index indirection, so the column pointers of
+ * pairwise_complete_policy do not apply. Marginals and the normalizer both
+ * come from the filtered joint histogram, so probabilities are relative to the
+ * pairwise-complete total even for a weighted base.
+ *
+ * @tparam Base       unweighted_policy or weighted_policy.
+ * @tparam DataSource Data source whose operator() yields the stored values.
+ */
+template <typename Base, typename DataSource> struct pairwise_complete_source_policy : Base {
+  static constexpr bool derives_marginals_from_joint = true;
+
+  DataSource const *source;
+  std::size_t attribute1;
+  std::size_t attribute2;
+
+  pairwise_complete_source_policy(Base base, DataSource const &src, std::size_t attr1,
+                                  std::size_t attr2)
+      : Base(base), source(&src), attribute1(attr1), attribute2(attr2) {}
+
+  /** @brief Include only instances where both attributes are observed (not missing). */
+  bool include(std::size_t inst) const {
+    return !is_missing((*source)(attribute1, inst)) && !is_missing((*source)(attribute2, inst));
+  }
+
+  /** @brief Normalize by the pairwise-complete total (passed as inv_n by compute_mi). */
+  double normalize(typename Base::histogram_type count, double inv_n) const {
+    return static_cast<double>(count) * inv_n;
+  }
+};
+
 // Trait to detect whether a policy has derives_marginals_from_joint = true.
 // Used by compute_mi to decide whether to derive marginals from the joint
 // histogram (pairwise-complete) or use precomputed attribute_information

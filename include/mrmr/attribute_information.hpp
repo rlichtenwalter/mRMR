@@ -4,8 +4,11 @@
 #ifndef MRMR_ATTRIBUTE_INFORMATION_HPP
 #define MRMR_ATTRIBUTE_INFORMATION_HPP
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
+#include <cstddef>
 #include <iterator>
 #include <limits>
 #include <mrmr/typedef.hpp>
@@ -43,8 +46,14 @@ public:
   template <typename ForwardIterator>
   attribute_information(ForwardIterator first, ForwardIterator last);
 
-  /** @brief Return the number of distinct values observed for this attribute. */
-  T num_values() const;
+  /**
+   * @brief Return the number of distinct values observed for this attribute.
+   *
+   * Returned as std::size_t rather than T: a T of width 8 bits can hold 256
+   * distinct values (255 observed values plus the missing sentinel in pairwise
+   * mode), and 256 does not fit in T.
+   */
+  std::size_t num_values() const;
 
   /** @brief Return the Shannon entropy of this attribute in bits. */
   double entropy() const;
@@ -76,12 +85,11 @@ attribute_information<T>::attribute_information(ForwardIterator first, ForwardIt
   }
 
   // find non-zero values in histogram and populate storage-optimized final PDF
-  T buckets = 0;
-  for (auto it = std::cbegin(temp_histogram); it != std::cend(temp_histogram); ++it) {
-    if (*it != 0) {
-      ++buckets;
-    }
-  }
+  // Counted in std::size_t: up to numeric_limits<T>::max() + 1 buckets can be
+  // populated, which overflows T itself.
+  auto const buckets =
+      static_cast<std::size_t>(std::count_if(std::cbegin(temp_histogram), std::cend(temp_histogram),
+                                             [](unsigned int freq) { return freq != 0; }));
   _pdf.resize(buckets);
   std::copy_if(std::cbegin(temp_histogram), std::cend(temp_histogram), std::begin(_pdf),
                [](unsigned int freq) { return freq != 0; });
@@ -91,11 +99,8 @@ attribute_information<T>::attribute_information(ForwardIterator first, ForwardIt
   _entropy = -1 * (_pdf * std::log(_pdf)).sum() / std::numbers::ln2;
 }
 
-template <typename T> T attribute_information<T>::num_values() const {
-  // _pdf.size() is std::size_t but T (the storage type) is constrained to
-  // hold values in [0, 255] by the static_assert in dataset.hpp. The cast
-  // is value-preserving for any well-formed instance.
-  return static_cast<T>(_pdf.size());
+template <typename T> std::size_t attribute_information<T>::num_values() const {
+  return _pdf.size();
 }
 
 template <typename T> double attribute_information<T>::entropy() const { return _entropy; }

@@ -97,9 +97,40 @@ top-level directory.
 build/mrmr -t '\t' -c 1 -d 'truncate' example.tsv
 ```
 
-Notes: Input data must be complete (no missing values). After discretization,
-attribute values are automatically compacted to contiguous integers starting
-from 0.
+Notes: After discretization, attribute values are automatically compacted to
+contiguous integers starting from 0. Each attribute's discretized range (maximum
+minus minimum) must be at most 255, and an attribute may have at most 255
+distinct values, since the largest stored value is reserved for missing data.
+Every data row must have as many fields as the header. Every delimiter separates
+two fields, so repeated delimiters (or one at the start or end of a line)
+enclose empty fields, which are read as missing values (see below). This applies
+to every delimiter, including space. Releases up to 2.2.2 collapsed a run of
+delimiters into one, so space-aligned input that relied on that now has empty
+fields.
+
+### Missing values
+
+With the default discrete method, `--missing` selects how missing fields (`NA`,
+`NaN`, `nan`, `?` or an empty field) are handled:
+
+- `error` (default): reject input that has any missing value
+- `pairwise`: compute each mutual information from the instances where both
+  attributes are observed (per-pair deletion, as in mRMRe)
+- `impute-mode`, `impute-median`, `impute-mean`: replace missing values per
+  attribute before ranking
+
+Continuous and mixed input (`--method=continuous`) must be complete.
+
+### Ensemble selection (mRMRe)
+
+`-e exhaustive` or `-e bootstrap` produces `-n` solutions of `-k` features each
+and prints a consensus ranking by selection frequency. Exhaustive starts each
+solution from a different top-ranked feature; bootstrap runs each solution on a
+bootstrap resample of the instances (`-s` sets the seed).
+
+```bash
+build/mrmr -e bootstrap -n 20 -k 5 -s 7 --missing=pairwise example.tsv
+```
 
 ## Installation
 
@@ -131,9 +162,9 @@ is not currently consumable via `find_package`.
 
 ## Design Notes: Dataset View Access Patterns
 
-The planned `dataset_view` class enables zero-copy bootstrap resampling for
-ensemble mRMR by referencing the parent dataset through an instance index vector
-(with duplicates for bootstrap). The MI hot loop must access data through this
+The `dataset_view` class enables zero-copy bootstrap resampling for ensemble
+mRMR by referencing the parent dataset through an instance index vector (with
+duplicates for bootstrap). The MI hot loop must access data through this
 indirection. Extensive benchmarking on this system (x86-64, GCC 14, -O3)
 compared multiple access strategies.
 
@@ -258,6 +289,27 @@ Full mRMR on continuous_dataset:
 | N=500, M=10  | 16 ms  |
 | N=1K, M=20   | 170 ms |
 
+### KSG sort cache and its key
+
+Each KSG and Ross call sorts both marginal columns. The outer-loop column is
+reused across many calls, so the last sorted column is cached (one entry per
+thread, O(N) memory). A cache hit requires the incoming column to have the same
+length and the same 128-bit hash of its values' exact bit patterns; the hash is
+one O(N) pass, against the O(N log N) sort it saves, and no copy of the column
+is stored.
+
+The cache is deliberately not keyed on the column's address: a caller may refill
+a buffer between calls, and freed storage is reused by later datasets
+(successive bootstrap resamples, for example), so an address says nothing about
+the values behind it.
+
+Two different columns of equal length would have to collide on all 128 bits to
+be mistaken for each other, a probability of about 2^-128 (3 x 10^-39) per
+comparison. That is far below the rate of undetected hardware memory errors, so
+results are treated as exact. Callers who want no cache at all can pass
+pre-sorted arrays through the `x_sorted`/`y_sorted` parameters, which bypasses
+both the lookup and the internal sort.
+
 ### Benchmark reproduction
 
 Benchmarks are in `test/bench_view_access.cpp`, `test/bench_view_tiled.cpp`,
@@ -269,13 +321,6 @@ Benchmarks are in `test/bench_view_access.cpp`, `test/bench_view_tiled.cpp`,
 ./build/test/bench_view_1m "[1m]"
 ./build/test/bench_continuous "[continuous]"
 ```
-
-## Planned Features
-
-- Missing value support: simple imputation methods (mode, median) and pairwise
-  complete observations (per-pair deletion as used in mRMRe) for mutual
-  information computation
-- mRMRe ensemble feature selection with bootstrap and exhaustive methods
 
 ## License
 

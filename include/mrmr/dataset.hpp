@@ -10,13 +10,13 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <locale>
 #include <mrmr/attribute_information.hpp>
-#include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/matrix.hpp>
 #include <mrmr/mi_policy.hpp>
+#include <mrmr/missing.hpp>
 #include <mrmr/typedef.hpp>
 #include <stdexcept>
+#include <string>
 #include <valarray>
 #include <vector>
 
@@ -29,8 +29,12 @@
  * mutual information computation. Entropy and marginal probabilities are precomputed
  * and cached for all attributes.
  *
- * Input data must be complete (no missing values). This class is not thread-safe
- * for concurrent mutual_information() calls on the same instance.
+ * Missing values are handled according to the missing_strategy given to the
+ * stream constructor. Each attribute's discretized range (maximum minus
+ * minimum) must not exceed std::numeric_limits<T>::max(), and because the
+ * largest value of T is reserved as the missing sentinel, an attribute may have
+ * at most std::numeric_limits<T>::max() distinct values (255 for unsigned char).
+ * mutual_information() is safe to call concurrently on the same instance.
  *
  * @tparam T Unsigned integer storage type. Must have
  *           std::numeric_limits<T>::max() <= 255 (typically unsigned char).
@@ -73,8 +77,12 @@ public:
    * @param is        Input stream positioned at the beginning of the header line.
    * @param dm        Discretization method applied to each value.
    * @param delimiter Field separator character (default tab).
-   * @throws std::runtime_error If the header newline is missing or column counts
-   *                            are inconsistent across rows.
+   * @throws std::runtime_error If the header newline is missing, column counts
+   *                            are inconsistent across rows or differ from the
+   *                            header, a field is not a number or allowed
+   *                            missing token, or an attribute's discretized
+   *                            range exceeds std::numeric_limits<T>::max() or
+   *                            it has more than that many distinct values.
    */
   dataset(std::istream &, discretization_method dm = ROUND, char delimiter = '\t',
           missing_strategy ms = missing_strategy::ERROR);
@@ -86,7 +94,9 @@ public:
    * laid out in row-major order (instance-major) unless @p column_major is true,
    * in which case column-major (attribute-major) layout is assumed.
    *
-   * @tparam U Source element type; must be convertible to the storage type T.
+   * @tparam U Source arithmetic element type. Values are discretized with @p dm
+   *           from U itself, then compacted, so U may be wider than T (for
+   *           example double or int).
    * @param data           Flat vector of data values.
    * @param num_instances  Number of instances (rows).
    * @param num_attributes Number of attributes (columns).
@@ -96,6 +106,10 @@ public:
    * @param delimiter      Field separator character used for stream output.
    * @throws std::logic_error If data.size() != num_instances * num_attributes, or
    *                          if names is non-empty and names.size() != num_attributes.
+   * @throws std::runtime_error If a value is not finite, or an attribute's
+   *                            discretized range exceeds
+   *                            std::numeric_limits<T>::max() or it has more than
+   *                            that many distinct values.
    */
   template <typename U>
   dataset(std::vector<U> data, std::size_t num_instances, std::size_t num_attributes,
@@ -173,8 +187,12 @@ void dataset<T>::transpose_and_discretize(matrix<U> const &temp, discretization_
     }
   };
 
-  // Sentinel value for missing data
-  constexpr auto missing_itype_sentinel = static_cast<itype>(missing_sentinel<T>::value);
+  // Marker for missing data in the pre-compaction itype space. It must be a
+  // value no observation can discretize to: discretize_value rejects anything
+  // at or above 2^63, so itype's maximum is never produced by real data. (The
+  // storage sentinel missing_sentinel<T>::value, 255, is an ordinary value
+  // here and must not be used: an observed 255 would be read as missing.)
+  constexpr itype missing_itype_sentinel = std::numeric_limits<itype>::max();
 
   auto discretize_value = [dm, ms](U value) -> itype {
     // Check for non-finite values (NaN/Inf)
@@ -276,6 +294,19 @@ void dataset<T>::transpose_and_discretize(matrix<U> const &temp, discretization_
       }
     }
 
+    // The largest T is the missing sentinel, so compacted values must stay below
+    // it: at most max() distinct observed values (255 for unsigned char). A
+    // range of max() is fine as long as some value in it is unobserved.
+    auto const distinct = static_cast<std::size_t>(
+        std::count_if(histogram.cbegin(), histogram.cend(), [](unsigned int c) { return c > 0; }));
+    if (distinct > static_cast<std::size_t>(missing_sentinel<T>::value)) {
+      throw std::runtime_error(
+          "attribute '" + attribute_name(attr) + "' has " + std::to_string(distinct) +
+          " distinct values under current discretization; at most " +
+          std::to_string(static_cast<int>(missing_sentinel<T>::value)) +
+          " are supported (the largest stored value is reserved for missing data)");
+    }
+
     // Build rank map: maps each populated translated value to a dense index
     std::vector<T> rank_map(range_size, 0);
     T rank = 0;
@@ -314,25 +345,23 @@ dataset<T>::dataset() : _data(0, 0), _delimiter('\t'), _use_pairwise_mi(false) {
 template <typename T>
 dataset<T>::dataset(std::istream &is, discretization_method dm, char delimiter, missing_strategy ms)
     : _delimiter(delimiter), _use_pairwise_mi(ms == missing_strategy::PAIRWISE) {
-  // the pointer below is managed via the library interface
-  is.imbue(std::locale(is.getloc(), new delimiter_ctype(_delimiter)));
+  // read header line with attribute names (split exactly like data rows)
+  _names = detail::read_header(is, _delimiter);
 
-  // read header line with attribute names
-  std::string name;
-  while (is.good() && is.peek() != '\n') {
-    is >> name;
-    _names.push_back(name);
-  }
-  if (is.peek() != '\n') {
-    throw std::runtime_error("missing required newline after header");
-  }
-
-  // read data matrix — always allow missing token parsing so the full file is
+  // read data rows — always allow missing token parsing so the full file is
   // read even when the strategy is ERROR (error is reported during discretization)
-  matrix<fptype> temp;
-  temp.set_delimiter(_delimiter);
-  temp.set_allow_missing(true);
-  is >> temp;
+  std::vector<fptype> row_major;
+  auto const [rows, columns] = detail::read_rows(is, _delimiter, true, _names.size(), row_major);
+  if (rows == 0) {
+    throw std::runtime_error("no data rows after the header");
+  }
+  matrix<fptype> temp(rows, columns);
+  for (std::size_t inst = 0; inst < rows; ++inst) {
+    for (std::size_t attr = 0; attr < columns; ++attr) {
+      temp(inst, attr) = row_major[inst * columns + attr];
+    }
+  }
+  row_major = std::vector<fptype>(); // release before discretization allocates
 
   transpose_and_discretize(temp, dm, ms);
 
@@ -356,7 +385,7 @@ template <typename U>
 dataset<T>::dataset(std::vector<U> data, std::size_t num_instances, std::size_t num_attributes,
                     bool column_major, std::vector<std::string> names, discretization_method dm,
                     char delimiter)
-    : _names(std::move(names)), _delimiter(delimiter) {
+    : _names(std::move(names)), _delimiter(delimiter), _use_pairwise_mi(false) {
   if (num_instances * num_attributes != data.size()) {
     throw std::logic_error("data size must equal the product of num_instances and num_attributes");
   }
@@ -367,7 +396,9 @@ dataset<T>::dataset(std::vector<U> data, std::size_t num_instances, std::size_t 
   } else if (num_attributes != _names.size()) {
     throw std::logic_error("names size must either equal num_attributes or be 0");
   }
-  matrix<T> temp(num_instances, num_attributes);
+  // Hold the source values at their own type U so that discretization (dm)
+  // sees them before any narrowing to the storage type T.
+  matrix<U> temp(num_instances, num_attributes);
   for (std::size_t instance_num = 0; instance_num < num_instances; ++instance_num) {
     for (std::size_t attribute_num = 0; attribute_num < num_attributes; ++attribute_num) {
       if (column_major) {

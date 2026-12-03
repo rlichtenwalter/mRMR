@@ -137,8 +137,11 @@ continuous_dataset<FloatT> bootstrap_resample(continuous_dataset<FloatT> const &
  *
  * Copies columns at their native types (unsigned char for discrete, double
  * for continuous) via friend access to internal storage, avoiding the
- * double round-trip through the row-major constructor which would
- * unnecessarily re-discretize already-compacted discrete values.
+ * double round-trip through the row-major constructor. Discrete codes keep
+ * their source meaning (as with dataset_view), so a sample's code denotes the
+ * same value as in the source even when the sample lacks some values.
+ * mutual_information() sizes histograms by the source's code range and takes
+ * marginals from the joint, so missing codes are handled.
  */
 inline mixed_dataset bootstrap_resample(mixed_dataset const &source, std::mt19937 &gen) {
   std::size_t n = source.num_instances();
@@ -174,6 +177,8 @@ inline mixed_dataset bootstrap_resample(mixed_dataset const &source, std::mt1993
       dst_col[i] = src_col[indices[i]];
     }
   }
+  // Codes keep their source meaning; MI sizes its histograms by these ranges.
+  result._discrete_code_count = source._discrete_code_count;
 
   // Resample continuous columns at native double type
   result._continuous_cols.resize(source._continuous_cols.size());

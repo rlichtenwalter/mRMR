@@ -108,6 +108,18 @@ static bool parse_ulong(char const *optarg_str, unsigned long &out) {
   return endptr != optarg_str && *endptr == '\0' && errno != ERANGE;
 }
 
+// Helper: check the 0-based class index against the loaded column count,
+// reporting the 1-based value the user passed to -c.
+static bool class_attribute_in_range(char const *program, std::size_t class_attribute,
+                                     std::size_t num_attributes) {
+  if (class_attribute < num_attributes) {
+    return true;
+  }
+  std::cerr << program << ": -c --class  " << (class_attribute + 1)
+            << " is out of range; the input has " << num_attributes << " column(s)\n";
+  return false;
+}
+
 // Long option indices for options without short flags
 enum : std::uint16_t { OPT_KSG_K = 256, OPT_MISSING };
 
@@ -133,8 +145,8 @@ int main(int argc, char *argv[]) try {
   std::size_t ksg_k = 6;
 #endif
 
-  // Missing value handling (parsed and validated; strategies other than 'error'
-  // are not yet wired into the dataset loading pipeline)
+  // Missing value handling for the discrete method (passed to the dataset
+  // constructor; continuous/mixed input must be complete)
   missing_strategy missing = missing_strategy::ERROR;
 
   // Ensemble options
@@ -386,6 +398,10 @@ int main(int argc, char *argv[]) try {
       return 0;
     }
 
+    if (!class_attribute_in_range(argv[0], class_attribute, data.num_attributes())) {
+      return 1;
+    }
+
     // Standard or ensemble mRMR on discrete data
     if (ensemble_mode) {
       if (feature_count == 0) {
@@ -453,6 +469,10 @@ int main(int argc, char *argv[]) try {
                   << data.attribute_entropy(a) << "\n";
       }
       return 0;
+    }
+
+    if (!class_attribute_in_range(argv[0], class_attribute, data.num_attributes())) {
+      return 1;
     }
 
     // Standard or ensemble mRMR on mixed data

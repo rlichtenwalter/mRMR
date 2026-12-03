@@ -12,8 +12,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <locale>
-#include <mrmr/detail/delimiter_ctype.hpp>
 #include <mrmr/ksg_estimator.hpp>
 #include <mrmr/matrix.hpp>
 #include <stdexcept>
@@ -47,9 +45,15 @@ public:
   /**
    * @brief Construct from a delimited text stream.
    *
+   * Every row must have exactly as many numeric fields as the header has
+   * names. Missing values are not supported.
+   *
    * @param is        Input stream with header + data rows.
    * @param delimiter Field separator (default tab).
    * @param ksg_k     Number of neighbors for KSG MI estimation (default 6).
+   * @throws std::runtime_error If the header newline is missing, a field is not
+   *                            a number, or a row's field count differs from
+   *                            the header's.
    */
   continuous_dataset(std::istream &is, char delimiter = '\t', std::size_t ksg_k = 6);
 
@@ -98,6 +102,7 @@ private:
 
   // Tag-dispatch helpers for mutual_information: FloatT==double passes column
   // pointers directly (zero-copy); other FloatT converts via thread_local scratch.
+  // Both rely on ksg_mi's content-keyed sort cache for outer-loop reuse.
   double mutual_information_ksg(std::size_t attr1, std::size_t attr2,
                                 std::true_type /*is_double*/) const;
   double mutual_information_ksg(std::size_t attr1, std::size_t attr2,
@@ -117,36 +122,20 @@ private:
 template <typename FloatT>
 continuous_dataset<FloatT>::continuous_dataset(std::istream &is, char delimiter, std::size_t ksg_k)
     : _ksg_k(ksg_k) {
-  is.imbue(std::locale(is.getloc(), new delimiter_ctype(delimiter)));
-
-  // Read header
-  std::string name;
-  while (is.good() && is.peek() != '\n') {
-    is >> name;
-    _names.push_back(name);
-  }
-  if (is.peek() != '\n') {
-    throw std::runtime_error("missing required newline after header");
-  }
-
-  // Read data into row-major buffer, then transpose to column-major
-  std::vector<FloatT> row_major;
+  // Header and rows are split by the same rules (detail::read_header /
+  // read_rows, which validate every row's field count against the header and
+  // reject non-numeric tokens). Rows go straight into a row-major buffer, then
+  // are transposed to column-major.
+  _names = detail::read_header(is, delimiter);
   std::size_t n_attr = _names.size();
-  _num_instances = 0;
-  FloatT val;
-  while (is >> val) {
-    row_major.push_back(val);
-    // After each value, check separator
-    if (row_major.size() % n_attr != 0) {
-      // Still reading within a row
-    }
+  std::vector<FloatT> row_major;
+  auto const [rows, columns] = detail::read_rows(is, delimiter, false, n_attr, row_major);
+  (void)columns; // equals n_attr whenever rows > 0
+  if (rows == 0) {
+    throw std::runtime_error("no data rows after the header");
   }
-  _num_instances = row_major.size() / n_attr;
-  if (_num_instances * n_attr != row_major.size()) {
-    throw std::runtime_error("data size is not a multiple of attribute count");
-  }
+  _num_instances = rows;
 
-  // Transpose to column-major
   _data.resize(n_attr * _num_instances);
   for (std::size_t inst = 0; inst < _num_instances; ++inst) {
     for (std::size_t attr = 0; attr < n_attr; ++attr) {
@@ -208,8 +197,8 @@ double continuous_dataset<FloatT>::mutual_information(std::size_t attr1, std::si
 }
 
 // Tag-dispatch overload: FloatT is double — pass column pointers directly.
-// Zero-copy access enables ksg_mi's internal sort cache to identify and reuse
-// previously sorted columns across MI calls (pointer-keyed single-entry cache).
+// ksg_mi's internal single-entry sort cache recognizes a repeated column by
+// its contents and reuses the sort across MI calls.
 template <typename FloatT>
 double continuous_dataset<FloatT>::mutual_information_ksg(std::size_t attr1, std::size_t attr2,
                                                           std::true_type /*is_double*/) const {
@@ -217,48 +206,28 @@ double continuous_dataset<FloatT>::mutual_information_ksg(std::size_t attr1, std
                 _ksg_k);
 }
 
-// Tag-dispatch overload: FloatT is not double — convert and cache via thread_local.
+// Tag-dispatch overload: FloatT is not double — convert into thread_local
+// double scratch buffers (intentionally leaked, as in ksg_estimator.hpp).
 //
-// ksg_mi's internal pointer-keyed cache cannot be used here: it keys on the
-// double* output buffer, which is a shared scratch buffer (same pointer,
-// different content each call → false hits). Instead, we maintain our own
-// single-entry cache keyed on the SOURCE float pointer (&_data[attr * N]),
-// which is unique and stable per column. This gives the same T=1 outer-loop
-// caching benefit as the double path: when attr1 is fixed across inner-loop
-// iterations, both the float→double conversion and the sort are skipped.
-// Pre-sorted arrays are always passed to ksg_mi via x_sorted/y_sorted,
-// bypassing its internal cache entirely (get_or_sort returns immediately
-// when provided != nullptr, without touching the cache state).
+// The scratch buffers are refilled on every call, which is safe because
+// ksg_mi's sort cache is keyed on contents, not on the buffer address: when
+// attr1 is fixed across inner-loop iterations its converted column is
+// unchanged and the sort is still reused. The O(N) conversion is negligible
+// next to the kd-tree build and search.
 template <typename FloatT>
 double continuous_dataset<FloatT>::mutual_information_ksg(std::size_t attr1, std::size_t attr2,
                                                           std::false_type /*not_double*/) const {
-  struct col_cache {
-    void const *src_key = nullptr;
-    std::size_t n = 0;
-    std::vector<double> *data = new std::vector<double>();
-    std::vector<double> *sorted = new std::vector<double>();
-  };
-  static thread_local col_cache c1, c2;
+  static thread_local auto *x_ptr = new std::vector<double>();
+  static thread_local auto *y_ptr = new std::vector<double>();
 
-  auto convert_and_sort = [this](col_cache &c, std::size_t attr) {
-    void const *src = &_data[attr * _num_instances];
-    if (c.src_key == src && c.n == _num_instances) {
-      return;
-    }
-    c.data->resize(_num_instances);
-    for (std::size_t i = 0; i < _num_instances; ++i) {
-      (*c.data)[i] = static_cast<double>(_data[attr * _num_instances + i]);
-    }
-    *c.sorted = *c.data;
-    std::sort(c.sorted->begin(), c.sorted->end());
-    c.src_key = src;
-    c.n = _num_instances;
+  auto convert = [this](std::vector<double> &out, std::size_t attr) {
+    auto const first = _data.cbegin() + static_cast<std::ptrdiff_t>(attr * _num_instances);
+    out.assign(first, first + static_cast<std::ptrdiff_t>(_num_instances));
   };
 
-  convert_and_sort(c1, attr1);
-  convert_and_sort(c2, attr2);
-  return ksg_mi(c1.data->data(), c2.data->data(), _num_instances, _ksg_k, c1.sorted->data(),
-                c2.sorted->data());
+  convert(*x_ptr, attr1);
+  convert(*y_ptr, attr2);
+  return ksg_mi(x_ptr->data(), y_ptr->data(), _num_instances, _ksg_k);
 }
 
 #endif // MRMR_HAS_CONTINUOUS
